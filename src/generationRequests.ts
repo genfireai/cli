@@ -223,8 +223,9 @@ async function buildGrounding(opts: GroundingFlags, resolveMedia: MediaResolver)
 // ─── Image ───────────────────────────────────────────────────────────────────
 
 export const IMAGE_QUALITIES = ['low', 'medium', 'high', 'auto'] as const;
-// 1.5K / 3K are image.seedream_v55's own tiers (the API refuses them elsewhere).
-export const IMAGE_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K'] as const;
+// 1.5K / 3K are image.seedream_v55's own tiers (the API refuses them
+// elsewhere); 8K is image.kling_image_v4's.
+export const IMAGE_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K', '8K'] as const;
 // Ideogram 4.5 edits only (image.ideogram_v4_5). The API rejects it on every
 // other model and without a source image, so the CLI checks the value only.
 export const IMAGE_EDIT_PRECISIONS = ['regular', 'high'] as const;
@@ -240,11 +241,94 @@ export const IMAGE_BACKGROUNDS = ['auto', 'transparent', 'opaque'] as const;
 const MOODBOARD_STRENGTHS = ['subtle', 'balanced', 'strong'] as const;
 const Z_IMAGE_CONTROL_MODES = ['none', 'canny', 'depth', 'pose'] as const;
 const Z_IMAGE_TILING_MODES = ['both', 'horizontal', 'vertical'] as const;
+/** Every image model but Kling Image 4.0 makes 1-4 per request (the API refuses more). */
+const IMAGE_MAX_COUNT = 4;
+
+// ─── Kling Image 4.0 (image.kling_image_v4) ──────────────────────────────────
+// The API's seam limits (backend/src/lib/models/klingImage4.ts, which this
+// package cannot import), mirrored for the checks made before anything
+// uploads. Over 9 independent images the API renders 9; a series runs 2-10.
+export const KLING_IMAGE4_ALIAS = 'image.kling_image_v4';
+const KLING_IMAGE4_MAX_COUNT = 10;
+const KLING_IMAGE4_MAX_ELEMENTS = 7;
+const KLING_IMAGE4_MAX_ELEMENT_VIEWS = 3;
+
+/** Kling Image 4.0's public alias. Never the Kling 4.0 VIDEO ids. */
+export function isKlingImage4Alias(model?: string): boolean {
+  return String(model ?? '').trim().toLowerCase() === KLING_IMAGE4_ALIAS;
+}
+
+/** One image element: its front image plus up to 3 extra angles (more are trimmed with a note, never refused). */
+export interface ImageElementSpec { frontal_image_url: string; reference_image_urls?: string[] }
+
+/** `--element front[,view,...]` → its media inputs, front first (not yet resolved). */
+export function parseElementSpec(spec: string): string[] {
+  const parts = String(spec ?? '').split(',').map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    throw new CliError('--element needs a front image, then up to 3 more angles, comma-separated (e.g. --element hero.png,hero_side.png).', 'invalid_elements');
+  }
+  // Adapt, don't refuse: extra angles are left out (never uploaded), as the API would trim them.
+  if (parts.length > 1 + KLING_IMAGE4_MAX_ELEMENT_VIEWS) {
+    trimNote(`--element ${parts[0]}: using the front image and its first ${KLING_IMAGE4_MAX_ELEMENT_VIEWS} angles (${parts.length - 1} given).`);
+  }
+  return parts.slice(0, 1 + KLING_IMAGE4_MAX_ELEMENT_VIEWS);
+}
+
+function trimNote(line: string): void {
+  process.stderr.write(`Note: ${line}\n`);
+}
+
+/**
+ * `--elements-file` entries, then `--element` entries, each media input
+ * resolved (URL, local path or run id). Undefined when neither flag is given.
+ */
+async function buildImageElements(opts: ImageFlags, resolveMedia: MediaResolver): Promise<ImageElementSpec[] | undefined> {
+  const specs: string[][] = [];
+  if (opts.elementsFile) {
+    const raw = await readJsonFile(opts.elementsFile, '--elements-file');
+    if (!Array.isArray(raw) || raw.length === 0) {
+      throw new CliError(`--elements-file must hold a JSON array of 1-${KLING_IMAGE4_MAX_ELEMENTS} { frontal_image_url, reference_image_urls? } objects.`, 'invalid_elements');
+    }
+    for (const entry of raw) {
+      const frontal = (entry as any)?.frontal_image_url;
+      const views = (entry as any)?.reference_image_urls ?? [];
+      if (typeof frontal !== 'string' || !frontal.trim() || !Array.isArray(views) || views.some((v) => typeof v !== 'string')) {
+        throw new CliError('--elements-file: every element needs a frontal_image_url string, and reference_image_urls (optional) must be an array of strings.', 'invalid_elements');
+      }
+      const kept = views.map((v: string) => v.trim()).filter(Boolean);
+      if (kept.length > KLING_IMAGE4_MAX_ELEMENT_VIEWS) {
+        trimNote(`--elements-file: using the first ${KLING_IMAGE4_MAX_ELEMENT_VIEWS} of ${kept.length} reference_image_urls for ${frontal.trim()}.`);
+      }
+      specs.push([frontal.trim(), ...kept.slice(0, KLING_IMAGE4_MAX_ELEMENT_VIEWS)]);
+    }
+  }
+  for (const spec of opts.element ?? []) specs.push(parseElementSpec(spec));
+  if (specs.length === 0) return undefined;
+  if (specs.length > KLING_IMAGE4_MAX_ELEMENTS) {
+    trimNote(`using the first ${KLING_IMAGE4_MAX_ELEMENTS} of ${specs.length} elements (--elements-file first, then --element).`);
+  }
+  const out: ImageElementSpec[] = [];
+  for (const [front, ...views] of specs.slice(0, KLING_IMAGE4_MAX_ELEMENTS)) {
+    const element: ImageElementSpec = { frontal_image_url: await resolveMedia(front) };
+    if (views.length > 0) {
+      element.reference_image_urls = [];
+      for (const view of views) element.reference_image_urls.push(await resolveMedia(view));
+    }
+    out.push(element);
+  }
+  return out;
+}
 
 export interface ImageFlags extends GroundingFlags {
   model?: string;
   aspectRatio?: string;
   count?: string;
+  /** Kling Image 4.0: one coherent set of `count` images (default 4 when -n is not given). */
+  series?: boolean;
+  /** Kling Image 4.0 elements, `front[,view,...]` each. */
+  element?: string[];
+  /** Kling Image 4.0 elements as a JSON array of { frontal_image_url, reference_image_urls? }. */
+  elementsFile?: string;
   image?: string[];
   mask?: string;
   quality?: string;
@@ -272,16 +356,26 @@ export function addImageRequestOptions(cmd: Command): Command {
   cmd
     .option('-m, --model <model>', 'Public model alias, e.g. image.nano_banana_2 (default: the API default image model)')
     .option('-a, --aspect-ratio <ratio>', 'Aspect ratio (16:9, 9:16, 1:1, …; see limits in `genfire models get`; default 16:9). A ONE-clip Genjudo run (video.seedance_2_5, exactly one --ref-video, --task reference / none or editing) defaults to auto — the clip\'s own frame, the same default the API applies')
-    .option('-n, --count <n>', 'Number of images (1-4)', '1')
+    // No commander default: 1 is applied in the builder, so a --series run
+    // without -n can leave the set size to the API (4).
+    .option('-n, --count <n>', `Number of images, 1-${IMAGE_MAX_COUNT} (default 1). ${KLING_IMAGE4_ALIAS}: 1-9, or with --series the set size, 2-${KLING_IMAGE4_MAX_COUNT} (default 4)`)
     .option(
       '-i, --image <urlOrPath>',
-      'Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 = the source plus up to 4 references; Ideogram Vector = up to 5 references)',
+      `Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 = the source plus up to 4 references; Ideogram Vector = up to 5 references; ${KLING_IMAGE4_ALIAS} = up to 10 together with --element, cited @Image1, @Image2…)`,
       collect,
       [] as string[]
     )
+    .option('--series', `${KLING_IMAGE4_ALIAS} only: ONE coherent set of related images, returned in order (storyboards, product sets, a character across scenes); -n is the set size, 2-${KLING_IMAGE4_MAX_COUNT} (default 4). Each image is billed`)
+    .option(
+      '--element <front[,view...]>',
+      `${KLING_IMAGE4_ALIAS} only: a subject (character, product) kept consistent — its front image, then up to ${KLING_IMAGE4_MAX_ELEMENT_VIEWS} more angles, comma-separated (URLs, local paths or run ids; a lone front is its own view). Repeat for up to ${KLING_IMAGE4_MAX_ELEMENTS}; cite them in the prompt as @Element1, @Element2…. Runs the edit path; -i images + elements are 10 at most (extra images are trimmed). Every element image is billed as an input`,
+      collect,
+      [] as string[]
+    )
+    .option('--elements-file <path>', `${KLING_IMAGE4_ALIAS} elements as a JSON array of { frontal_image_url, reference_image_urls? } (the --element form, from a file; --element entries follow these)`)
     .option('--mask <urlOrPath>', 'Inpaint mask (white = repaint, black = keep), same size as the source. Needs -i. Models with capabilities.masked_inpaint only')
     .option('-q, --quality <level>', 'Quality tier: low, medium, high, auto (image.gpt_image_2 / image.gpt_image_25_*; image.gpt_image_26_* prices its own ladder, low 4x / medium 20x / high 22x, so quote it with `genfire cost image`) — image.grok_imagine_2 takes low or medium; image.ideogram_v4_5 and image.ideogram_vector take low, medium or high (default medium)')
-    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price)')
+    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price; image.kling_image_v4 = 2K, 4K or 8K, default 2K, priced per tier — quote it with `genfire cost image`)')
     .option('--edit-precision <level>', `Edit precision: ${IMAGE_EDIT_PRECISIONS.join(', ')} (image.ideogram_v4_5 edits with -i only). high = Precise Edit: keeps every pixel the prompt does not name, same price`)
     .option('--output-format <format>', `Output: ${IMAGE_OUTPUT_FORMATS.join(', ')}. image.seedream_v55: png or jpeg, same price. image.gpt_image_26_sunburst / image.gpt_image_26_flare: png, gif or svg — gif = ONE animated GIF, billed ×ceil(frames ÷ 6); svg = ONE vector (with -i the edit renders, then is vectorized), plus a vectorizing fee. Both make one output whatever -n says`)
     .option('--reasoning-effort <level>', `How much GPT Image 2.6 plans before drawing: ${IMAGE_REASONING_EFFORTS.join(', ')} (default low — fastest; high is best for dense text and layouts). No extra cost`)
@@ -303,8 +397,14 @@ export function addImageRequestOptions(cmd: Command): Command {
 
 /** Validation that needs no network — runs before any upload. */
 export function validateImageFlags(opts: ImageFlags): void {
-  const count = num(opts.count ?? '1', '--count', { int: true, min: 1, max: 4 });
+  const maxCount = isKlingImage4Alias(opts.model) ? KLING_IMAGE4_MAX_COUNT : IMAGE_MAX_COUNT;
+  const count = num(opts.count ?? '1', '--count', { int: true, min: 1, max: maxCount });
   void count;
+  // More than 7 subjects / 3 angles are trimmed with a note in buildImageElements (adapt, don't refuse);
+  // only an element with no front image is refused here, before any upload.
+  for (const spec of opts.element ?? []) {
+    if (String(spec ?? '').split(',').every((part) => !part.trim())) parseElementSpec(spec);
+  }
   if ((opts.image?.length ?? 0) > 14) {
     throw new CliError('At most 14 -i/--image inputs are allowed for a multi-image edit', 'too_many_images');
   }
@@ -348,10 +448,17 @@ export async function buildImageRequest(opts: ImageFlags, resolveMedia: MediaRes
     model: opts.model,
     aspect_ratio: opts.aspectRatio,
     // ALWAYS sent (default 1): the quote fingerprint keys `count`, so a body
-    // that omits it hashes differently from one that says 1.
-    count: num(opts.count ?? '1', '--count', { int: true }),
+    // that omits it hashes differently from one that says 1. The one
+    // exception is a --series with no -n: left out, the API renders (and
+    // bills) its default set of 4 — `cost` and `generate` both omit it, so
+    // the quote still matches.
+    count: opts.series && opts.count === undefined ? undefined : num(opts.count ?? '1', '--count', { int: true }),
+    // Kling Image 4.0: a series and its elements are price inputs, built here
+    // so `genfire cost image` quotes the same body `generate image` sends.
+    series: opts.series ? true : undefined,
     image_url: urls.length === 1 ? urls[0] : undefined,
     image_urls: urls.length > 1 ? urls : undefined,
+    elements: await buildImageElements(opts, resolveMedia),
     mask_url: opts.mask ? await resolveMedia(opts.mask) : undefined,
     quality: opts.quality,
     resolution: opts.resolution,

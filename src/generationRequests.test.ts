@@ -472,6 +472,85 @@ test('image builder: styles, Z-Image tuning and grounding', async () => {
   await assert.rejects(buildImageRequest({ count: '5' }, passthrough), /between 1 and 4/);
 });
 
+test('Kling Image 4.0: --series, --element and 8K reach both bodies identically, and @Image1 / @Element1 are no handles', async () => {
+  const flags = [
+    '-m', 'image.kling_image_v4', '--series', '-n', '10', '-r', '8K', '-a', '3:2',
+    '-i', 'https://cdn.example/style.png',
+    '--element', 'https://cdn.example/hero.png, https://cdn.example/hero_side.png',
+    '--element', 'https://cdn.example/chest.png',
+  ];
+  const prompt = 'a storyboard: @Element1 finds @Element2 in the style of @Image1';
+  const gen = bodyOf(await runCli(['generate', 'image', prompt, ...flags, '--no-wait']), '/images/generations');
+  const est = bodyOf(await runCli(['cost', 'image', prompt, ...flags]), '/models/estimate-cost');
+  const { prompt: sent, ...genRest } = gen;
+  assert.equal(sent, prompt, 'positional tokens stay in the prompt for the model');
+  assert.equal(gen.mentions, undefined, 'nothing bound as an influencer');
+  assert.deepEqual(genRest, est, 'a quote stays spendable');
+  assert.equal(gen.series, true);
+  assert.equal(gen.count, 10);
+  assert.equal(gen.resolution, '8K');
+  assert.equal(gen.image_url, 'https://cdn.example/style.png');
+  assert.deepEqual(gen.elements, [
+    { frontal_image_url: 'https://cdn.example/hero.png', reference_image_urls: ['https://cdn.example/hero_side.png'] },
+    { frontal_image_url: 'https://cdn.example/chest.png' },
+  ]);
+
+  // A series with no -n leaves the set size to the API (its default) — on both sides.
+  const bare = ['-m', 'image.kling_image_v4', '--series'];
+  const genBare = bodyOf(await runCli(['generate', 'image', 'a product set', ...bare, '--no-wait']), '/images/generations');
+  const estBare = bodyOf(await runCli(['cost', 'image', 'a product set', ...bare]), '/models/estimate-cost');
+  assert.equal('count' in genBare, false);
+  assert.equal('count' in estBare, false);
+  assert.equal(genBare.series, true);
+  // Without --series the count is still always sent, and no Kling field rides along.
+  const plain = await buildImageRequest({ model: 'image.kling_image_v4' }, passthrough);
+  assert.equal(plain.count, 1);
+  assert.equal('series' in plain, false);
+  assert.equal('elements' in plain, false);
+});
+
+test('Kling Image 4.0: count reaches 10 only on image.kling_image_v4, and extra element angles / subjects are trimmed, not refused', async () => {
+  assert.equal((await buildImageRequest({ model: 'image.kling_image_v4', count: '10' }, passthrough)).count, 10);
+  await assert.rejects(buildImageRequest({ model: 'image.kling_image_v4', count: '11' }, passthrough), /between 1 and 10/);
+  // Kling 4.0 VIDEO is not the image model.
+  await assert.rejects(buildImageRequest({ model: 'video.kling_v4', count: '5' }, passthrough), /between 1 and 4/);
+  await assert.rejects(buildImageRequest({ model: 'image.nano_banana_2', count: '5', series: true }, passthrough), /between 1 and 4/);
+
+  const views = await buildImageRequest({ model: 'image.kling_image_v4', element: ['front.png,left.png,right.png,back.png'] }, passthrough);
+  assert.deepEqual(views.elements, [{
+    frontal_image_url: 'https://cdn.example/front.png',
+    reference_image_urls: ['https://cdn.example/left.png', 'https://cdn.example/right.png', 'https://cdn.example/back.png'],
+  }]);
+  // Adapt, don't refuse: a 4th angle and an 8th element are trimmed (with a stderr note), not refused.
+  type Els = Array<{ frontal_image_url: string; reference_image_urls?: string[] }>;
+  const trimmedViews = (await buildImageRequest({ element: ['a.png,b.png,c.png,d.png,e.png'] }, passthrough)).elements as Els;
+  assert.deepEqual(trimmedViews[0].reference_image_urls, ['https://cdn.example/b.png', 'https://cdn.example/c.png', 'https://cdn.example/d.png']);
+  await assert.rejects(buildImageRequest({ element: [' , '] }, passthrough), /needs a front image/);
+  const eight = Array.from({ length: 8 }, (_, i) => `el_${i}.png`);
+  const seven = (await buildImageRequest({ element: eight }, passthrough)).elements as Els;
+  assert.equal(seven.length, 7);
+  assert.equal(seven[6].frontal_image_url, 'https://cdn.example/el_6.png');
+
+  // --elements-file entries come first, --element entries follow; 7 in all.
+  const dir = mkdtempSync(join(tmpdir(), 'kling-image4-'));
+  try {
+    const file = join(dir, 'elements.json');
+    writeFileSync(file, JSON.stringify([{ frontal_image_url: 'https://cdn.example/a.png', reference_image_urls: ['https://cdn.example/a2.png'] }]));
+    const both = await buildImageRequest({ model: 'image.kling_image_v4', elementsFile: file, element: ['b.png'] }, passthrough);
+    assert.deepEqual(both.elements, [
+      { frontal_image_url: 'https://cdn.example/a.png', reference_image_urls: ['https://cdn.example/a2.png'] },
+      { frontal_image_url: 'https://cdn.example/b.png' },
+    ]);
+    const capped = (await buildImageRequest({ elementsFile: file, element: Array.from({ length: 7 }, (_, i) => `el_${i}.png`) }, passthrough)).elements as Els;
+    assert.equal(capped.length, 7);
+    assert.equal(capped[0].frontal_image_url, 'https://cdn.example/a.png');
+    writeFileSync(file, JSON.stringify([{ reference_image_urls: ['https://cdn.example/a2.png'] }]));
+    await assert.rejects(buildImageRequest({ elementsFile: file }, passthrough), /frontal_image_url/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('parsers', () => {
   assert.deepEqual(parseLoraSpecs(['a', 'b:0.5'], '--lora', 3), [{ id: 'a' }, { id: 'b', scale: 0.5 }]);
   assert.throws(() => parseLoraSpecs(['a', 'b', 'c', 'd'], '--lora', 3), /at most 3/);
@@ -579,6 +658,22 @@ test('speech: text after the variadic --audio-url is recovered', async () => {
   const body = bodyOf(calls, '/audio/speech');
   assert.equal(body.text, 'Hello @Audio1');
   assert.deepEqual(body.audio_urls, ['https://cdn.example/v.mp3']);
+});
+
+test('speech: Seed TTS 3.0 takes --voice-instruction and a locale --language, and needs no voice id', async () => {
+  const calls = await runCli([
+    'generate', 'speech', 'Welcome back to the show.', '-m', 'speech.seed_tts_3',
+    '--voice-instruction', 'warm and unhurried', '--language', 'en-GB', '--pitch', '2', '--format', 'opus', '--no-wait',
+  ]);
+  const body = bodyOf(calls, '/audio/speech');
+  assert.equal(body.model, 'speech.seed_tts_3');
+  assert.equal(body.text, 'Welcome back to the show.');
+  assert.equal(body.voice_instruction, 'warm and unhurried');
+  // --language rides as language_code; the API reads it as Seed TTS 3.0's `language`.
+  assert.equal(body.language_code, 'en-GB');
+  assert.equal(body.pitch, 2);
+  assert.equal(body.output_format, 'opus');
+  assert.equal(body.voice_id, undefined);
 });
 
 test('looksLikePrompt: existing paths, URLs, issued run ids and path-shaped words are media; prose is the prompt', () => {

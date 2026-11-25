@@ -153,7 +153,8 @@ export function registerInfluencersCommand(program: Command): void {
  * "@maya holding @red_bottle" binds Maya and the bottle. Returns `null` when
  * no handle names an influencer. Throws only when NO handle names either an
  * influencer or an element (almost always a typo, and cheaper to catch before
- * the run is billed).
+ * the run is billed) — positional tokens (@Image1, @Element1…) never count as
+ * unknown.
  *
  * Before this, the FIRST handle had to be an influencer: any element mention
  * (`genfire elements` advertises exactly that usage) died with
@@ -180,8 +181,14 @@ export async function resolveMentionFromPrompt(
   const elementHandles = new Set(elements.data.map((e) => (e.handle || '').toLowerCase()).filter(Boolean));
   if (handles.some((h) => elementHandles.has(h.toLowerCase()))) return null;
 
+  // @Image1 / @Element2 / @Video1 / @Audio1 cite the request's OWN inputs by
+  // position (Kling Image 4.0's -i images and --element subjects, for one) —
+  // the model reads them, so they are no handle to look up or refuse.
+  const unknown = handles.filter((h) => !/^(?:image|element|video|audio)\d+$/i.test(h));
+  if (unknown.length === 0) return null;
+
   throw new CliError(
-    `No influencer or element with handle ${handles.map((h) => '@' + h).join(', ')}. ` +
+    `No influencer or element with handle ${unknown.map((h) => '@' + h).join(', ')}. ` +
     'Run `genfire influencers list` or `genfire elements list` to see available handles.',
     'unknown_mention_handle'
   );

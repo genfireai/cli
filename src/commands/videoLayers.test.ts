@@ -6,8 +6,10 @@ import {
   liveOpChangesFromFlags,
   parseNumbers,
   parsePair,
+  planEditCommand,
   parseTrim,
   registerVideoLayersCommand,
+  uploadLocalImages,
 } from './videoLayers.js';
 
 // Video Layers goes straight through publicApiRequest, so these drive the real
@@ -66,7 +68,7 @@ test('video-layers is hidden, aliased vl, and has the full verb set', () => {
   assert.equal((cmd as any)._hidden, true);
   assert.deepEqual(cmd.aliases(), ['vl']);
   assert.deepEqual(cmd.commands.map((c) => c.name()), [
-    'flags', 'list', 'create', 'get', 'version', 'mattes', 'live-ops', 'edit', 'segment', 'track', 'render', 'job', 'cancel', 'undo', 'rename', 'delete',
+    'flags', 'list', 'create', 'get', 'plan', 'version', 'mattes', 'live-ops', 'edit', 'segment', 'track', 'render', 'job', 'cancel', 'undo', 'rename', 'delete',
   ]);
 });
 
@@ -116,6 +118,41 @@ test('render: a free mp4 starts without --yes', async () => {
   const { calls } = await runCli(['vl', 'render', 'vlp_1'], (c) => (c.url.endsWith('/quote/render') ? { credits: 0, seconds: 12, notes: [] } : { job: { ...job, type: 'render' } }));
   assert.deepEqual(calls.map((c) => c.url), [`${BASE}/video-layers/vlp_1/quote/render`, `${BASE}/video-layers/vlp_1/render`]);
   assert.equal(calls[1].body.quote_credits, 0);
+});
+
+test('plan posts the sentence and prints the paid edit as a command; nothing starts', async () => {
+  const { calls, out } = await runCli(
+    ['vl', 'plan', 'vlp_1', 'make', 'it', '1985', '-l', 'red car', '--location', 'Oslo'],
+    () => ({
+      plan: { summary: 'Restyle the whole shot as if filmed in 1985.', action: { type: 'edit' }, controls: [{ label: 'Year', kind: 'slider', value: 1985 }], context: [], notes: [] },
+      apply: { type: 'edit', version_id: 'vlv_1', edit: { kind: 'restyle', prompt: '', year: 1985, model: 'omni' } },
+      notes: [],
+    }),
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, `${BASE}/video-layers/vlp_1/plan`);
+  assert.deepEqual(calls[0].body, { instruction: 'make it 1985', selected: ['red car'], location: 'Oslo' });
+  assert.match(out, /genfire video-layers edit vlp_1 restyle --year 1985 --model omni --version-id vlv_1/);
+});
+
+test('plan --apply saves a free live-ops plan, and only that', async () => {
+  const liveOps = { global: { exposure: 0.2 } };
+  const { calls } = await runCli(
+    ['vl', 'plan', 'vlp_1', 'brighter', '--apply'],
+    (c) => (c.method === 'POST'
+      ? { plan: { summary: 'Brighter.', action: { type: 'live' } }, apply: { type: 'live_ops', version_id: 'vlv_1', live_ops: liveOps } }
+      : { version: { id: 'vlv_1', preview_url: null }, notes: [] }),
+  );
+  assert.deepEqual(calls.map((c) => c.method), ['POST', 'PATCH']);
+  assert.deepEqual(calls[1].body, { live_ops: liveOps, version_id: 'vlv_1' });
+});
+
+test('planEditCommand quotes shell-unsafe values', () => {
+  assert.equal(
+    planEditCommand('vlp_1', { kind: 'replace', layer: "the dog's ball", prompt: 'a red ball', reference_image_url: null }),
+    "genfire video-layers edit vlp_1 replace -l 'the dog'\\''s ball' -p 'a red ball'",
+  );
 });
 
 test('live-ops sends declarative changes via PATCH', async () => {
@@ -175,7 +212,42 @@ test('parsers', () => {
     { op: 'feather', layer: 'car', px: 3 },
     { op: 'clear', what: 'all' },
   ]);
+  assert.deepEqual(liveOpChangesFromFlags({ raw: '1', palette: 'teal-orange' }), [{ op: 'look', raw: 1, palette: 'teal-orange' }]);
+  assert.deepEqual(liveOpChangesFromFlags({ palette: '#112233, #ddeeff', paletteStrength: '0.4' }), [{ op: 'look', palette: ['#112233', '#ddeeff'], palette_strength: 0.4 }]);
   assert.deepEqual(editBodyFromFlags('remove', { layer: ['a', 'b'] }), { kind: 'remove', layers: ['a', 'b'] });
   assert.deepEqual(editBodyFromFlags('relight', { azimuth: '30', color: '#ffcc88' }), { kind: 'relight', color: '#ffcc88', azimuth: 30 });
   assert.throws(() => editBodyFromFlags('explode', {}), /kind must be one of/);
+  assert.deepEqual(editBodyFromFlags('retime', { layer: ['woman'], speed: '2', target: 'Background' }), { kind: 'retime', layer: 'woman', target: 'background', speed: 2 });
+  assert.deepEqual(editBodyFromFlags('move', { layer: ['head'], scale: '1.4', anchor: 'frame' }), { kind: 'move', layer: 'head', anchor: 'frame', scale: 1.4 });
+  assert.deepEqual(editBodyFromFlags('move', { layer: ['head'], target: 'background' }), { kind: 'move', layer: 'head' }); // retime-only flag ignored
+});
+
+test('--image surface=source becomes a text change with the image (+ --fit); bad input explains itself', () => {
+  const url = 'https://firebasestorage.googleapis.com/v0/b/b/o/a.png?alt=media&token=t';
+  assert.deepEqual(liveOpChangesFromFlags({ image: [`billboard=${url}`, 'shop sign=run_abc'], fit: 'Cover' }), [
+    { op: 'text', plane: 'billboard', image: url, fit: 'cover' },
+    { op: 'text', plane: 'shop sign', image: 'run_abc', fit: 'cover' },
+  ]);
+  assert.deepEqual(liveOpChangesFromFlags({ image: ['billboard=./logo.png'] }), [{ op: 'text', plane: 'billboard', image: './logo.png' }]);
+  assert.throws(() => liveOpChangesFromFlags({ image: ['logo.png'] }), /--image takes <surface>=<image>/);
+  assert.throws(() => liveOpChangesFromFlags({ image: ['sign=a.png'], fit: 'zoom' }), /--fit/);
+});
+
+test('uploadLocalImages uploads only local files; URLs and run ids pass through to the server', async () => {
+  const uploaded: string[] = [];
+  const out = await uploadLocalImages(
+    [
+      { op: 'text', plane: 'a', image: './logo.png' },
+      { op: 'text', plane: 'b', image: 'run_abc' },
+      { op: 'text', plane: 'c', image: 'https://x.test/a.png' },
+      { op: 'recolor', layer: 'car', image: './logo.png' },
+    ],
+    async (path) => { uploaded.push(path); return 'https://storage.googleapis.com/b/public-api-uploads/acct_u/asset_1.png'; },
+    (path) => path === './logo.png',
+  );
+  assert.deepEqual(uploaded, ['./logo.png']);
+  assert.equal(out[0].image, 'https://storage.googleapis.com/b/public-api-uploads/acct_u/asset_1.png');
+  assert.equal(out[1].image, 'run_abc');
+  assert.equal(out[2].image, 'https://x.test/a.png');
+  assert.equal(out[3].image, './logo.png');
 });

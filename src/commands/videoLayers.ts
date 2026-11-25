@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { publicApiRequest } from '../client.js';
+import { existsSync, readFileSync } from 'node:fs';
+import { createClient, publicApiRequest } from '../client.js';
 import { CliError } from '../errors.js';
 import { bold, dim, green, printResult, printTable, yellow } from '../output.js';
 
@@ -108,8 +108,9 @@ export function parsePair(raw: string, what: string): [string, string] {
 
 /** The `changes` list the live-ops flags describe (exported for the tests). */
 export function liveOpChangesFromFlags(opts: {
-  recolor?: string[]; feather?: string[]; text?: string[]; clear?: string[];
+  recolor?: string[]; feather?: string[]; text?: string[]; image?: string[]; fit?: string; clear?: string[];
   blur?: string; keepSharp?: string[]; exposure?: string; contrast?: string; saturation?: string; temperature?: string; layer?: string;
+  raw?: string; palette?: string; paletteStrength?: string;
   changes?: string;
 }): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
@@ -129,17 +130,55 @@ export function liveOpChangesFromFlags(opts: {
     if (v !== undefined) grade[k] = v;
   }
   if (Object.keys(grade).length) out.push({ op: 'grade', ...(opts.layer ? { layer: opts.layer } : {}), ...grade });
+  if (opts.raw !== undefined || opts.palette !== undefined || opts.paletteStrength !== undefined) {
+    const look: Record<string, unknown> = { op: 'look' };
+    if (opts.raw !== undefined) look.raw = num(opts.raw, '--raw');
+    // A preset name ("teal-orange") or comma-separated hex colours.
+    if (opts.palette !== undefined) look.palette = opts.palette.includes('#') ? opts.palette.split(',').map((h) => h.trim()).filter(Boolean) : opts.palette;
+    if (opts.paletteStrength !== undefined) look.palette_strength = num(opts.paletteStrength, '--palette-strength');
+    out.push(look);
+  }
   if (opts.blur !== undefined) out.push({ op: 'blur_background', amount: num(opts.blur, '--blur'), ...(opts.keepSharp?.length ? { keep_sharp: opts.keepSharp } : {}) });
   for (const t of opts.text ?? []) {
     const at = t.indexOf('=');
     if (at <= 0) throw new CliError('--text takes <surface>=<text>, e.g. "shop sign=OPEN".', 'invalid_argument');
     out.push({ op: 'text', plane: t.slice(0, at).trim(), text: t.slice(at + 1) });
   }
+  for (const t of opts.image ?? []) {
+    // The FIRST '=' splits: a Genfire URL carries '=' in its query (alt=media&token=…), a surface name does not.
+    const at = t.indexOf('=');
+    if (at <= 0) throw new CliError('--image takes <surface>=<image>, e.g. "billboard=./logo.png" (a local file, a run id or an uploaded Genfire URL).', 'invalid_argument');
+    const fit = opts.fit ? String(opts.fit).toLowerCase() : undefined;
+    if (fit && !['contain', 'cover', 'fill'].includes(fit)) throw new CliError('--fit is contain, cover or fill.', 'invalid_argument');
+    out.push({ op: 'text', plane: t.slice(0, at).trim(), image: t.slice(at + 1).trim(), ...(fit ? { fit } : {}) });
+  }
   for (const c of opts.clear ?? []) out.push(c === 'all' ? { op: 'clear', what: 'all' } : { op: 'clear', layer: c });
   if (opts.changes) {
     let parsed: unknown;
     try { parsed = JSON.parse(opts.changes); } catch { throw new CliError('--changes must be JSON: a change object or a list of them.', 'invalid_argument'); }
     out.push(...(Array.isArray(parsed) ? parsed : [parsed]) as Array<Record<string, unknown>>);
+  }
+  return out;
+}
+
+/**
+ * Upload every `text` change's image that is a LOCAL file and swap in its
+ * asset_url (exported for the tests). URLs and run ids pass through: the
+ * server resolves run ids and refuses URLs outside Genfire storage.
+ */
+export async function uploadLocalImages(
+  changes: Array<Record<string, unknown>>,
+  upload: (path: string) => Promise<string>,
+  isFile: (path: string) => boolean = existsSync,
+): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const c of changes) {
+    const image = c.image;
+    if (c.op === 'text' && typeof image === 'string' && !/^https?:\/\//i.test(image) && isFile(image)) {
+      out.push({ ...c, image: await upload(image) });
+    } else {
+      out.push(c);
+    }
   }
   return out;
 }
@@ -161,12 +200,49 @@ export function editBodyFromFlags(kind: string, opts: Record<string, any>): Reco
     ...(opts.attribute ? { attribute: opts.attribute } : {}),
     ...(opts.model ? { model: opts.model } : {}),
     ...(opts.versionId ? { version_id: opts.versionId } : {}),
+    ...(kind === 'move' && opts.anchor ? { anchor: String(opts.anchor).toLowerCase() } : {}),
+    ...(kind === 'retime' && opts.target ? { target: String(opts.target).toLowerCase() } : {}),
   };
-  for (const k of ['azimuth', 'elevation', 'intensity', 'softness', 'amount', 'dx', 'dy', 'scale', 'speed'] as const) {
+  for (const k of ['azimuth', 'elevation', 'intensity', 'softness', 'amount', 'dx', 'dy', 'scale', 'speed', 'year'] as const) {
     const v = num(opts[k], `--${k}`);
     if (v !== undefined) body[k] = v;
   }
   return body;
+}
+
+const shellArg = (v: unknown): string => {
+  const s = String(v);
+  return /^[A-Za-z0-9._#:/,=@+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+};
+
+/** The CLI line that carries out a plan's edit. Paid: it quotes first, like any edit. */
+export function planEditCommand(projectId: string, edit: Record<string, unknown>): string {
+  const parts = ['genfire', 'video-layers', 'edit', shellArg(projectId), shellArg(edit.kind)];
+  const layers = Array.isArray(edit.layers) ? edit.layers : edit.layer ? [edit.layer] : [];
+  for (const l of layers) parts.push('-l', shellArg(l));
+  if (typeof edit.prompt === 'string' && edit.prompt) parts.push('-p', shellArg(edit.prompt));
+  if (edit.reference_image_url) parts.push('--reference', shellArg(edit.reference_image_url));
+  if (Array.isArray(edit.box)) parts.push('--box', edit.box.join(','));
+  for (const k of ['azimuth', 'elevation', 'color', 'intensity', 'softness', 'attribute', 'amount', 'dx', 'dy', 'scale', 'anchor', 'speed', 'target', 'year', 'model'] as const) {
+    const v = edit[k];
+    if (v !== undefined && v !== null && v !== '') parts.push(`--${k}`, shellArg(v));
+  }
+  return parts.join(' ');
+}
+
+interface VLPlanResult {
+  plan: {
+    summary: string;
+    action: { type: string };
+    controls?: Array<{ label: string; kind: string; value: unknown }>;
+    context?: Array<{ kind: string; label: string; detail?: string }>;
+    notes?: string[];
+  };
+  apply: null
+    | { type: 'live_ops'; version_id: string; live_ops: unknown }
+    | { type: 'edit'; version_id: string; edit: Record<string, unknown> }
+    | { type: 'segment'; prompt: string; how: string };
+  notes?: string[];
 }
 
 function printQuote(q: VLQuote, what: string, hint: string): void {
@@ -324,6 +400,45 @@ export function registerVideoLayersCommand(program: Command, deps: { pollMs?: nu
       printResult(s, () => printSummary(s));
     });
 
+  vl.command('plan <projectId> <instruction...>')
+    .description('Describe a change in plain words ("make it 1985"); prints the plan and how to apply it. Free; applies nothing unless --apply')
+    .option('-l, --layer <layer>', 'A layer the sentence means by "it" / "her" (repeatable)', repeat, [] as string[])
+    .option('--location <city>', 'City for today\'s weather or local events')
+    .option('--version-id <versionId>', 'Version to plan on (default: current)')
+    .option('--apply', 'Apply a free live-ops plan now (paid edits are only printed: run the edit command, which quotes first)')
+    .action(async (projectId: string, words: string[], opts: { layer: string[]; location?: string; versionId?: string; apply?: boolean }) => {
+      const body = {
+        instruction: words.join(' '),
+        ...(opts.layer.length ? { selected: opts.layer } : {}),
+        ...(opts.location ? { location: opts.location } : {}),
+        ...(opts.versionId ? { version_id: opts.versionId } : {}),
+      };
+      const out = await publicApiRequest<VLPlanResult>('POST', projectPath(projectId, '/plan'), { body });
+      let applied: { version: VLVersionSummary; notes: string[] } | null = null;
+      if (opts.apply && out.apply?.type === 'live_ops') {
+        applied = await publicApiRequest<{ version: VLVersionSummary; notes: string[] }>('PATCH', projectPath(projectId, '/live-ops?view=summary'), {
+          body: { live_ops: out.apply.live_ops, version_id: out.apply.version_id },
+        });
+      }
+      printResult(applied ? { ...out, applied } : out, () => {
+        process.stdout.write(`${bold(out.plan.summary)}\n`);
+        for (const c of out.plan.context ?? []) process.stdout.write(`${dim(`${c.label}:`)} ${c.detail ?? ''}\n`);
+        for (const c of out.plan.controls ?? []) process.stdout.write(`${dim('control')} ${c.label} (${c.kind}) = ${Array.isArray(c.value) ? c.value.join(', ') : String(c.value)}\n`);
+        for (const n of [...(out.plan.notes ?? []), ...(out.notes ?? [])]) process.stdout.write(`${yellow('note')} ${n}\n`);
+        const a = out.apply;
+        if (!a) return;
+        if (a.type === 'live_ops') {
+          process.stdout.write(applied
+            ? `${green('✓')} Applied (free) on ${bold(applied.version.id)}\n`
+            : `${dim('Free:')} run again with --apply to save it.\n`);
+        } else if (a.type === 'edit') {
+          process.stdout.write(`${dim('Paid edit, quotes first:')} ${planEditCommand(projectId, a.edit)}${a.version_id ? ` --version-id ${shellArg(a.version_id)}` : ''}\n`);
+        } else {
+          process.stdout.write(`${dim('Not a layer yet:')} ${a.how}\n`);
+        }
+      });
+    });
+
   vl.command('version <projectId> <versionId>')
     .description('Show one version')
     .option('--full', 'The whole version document')
@@ -340,7 +455,7 @@ export function registerVideoLayersCommand(program: Command, deps: { pollMs?: nu
     });
 
   vl.command('live-ops <projectId>')
-    .description('Free, instant looks: recolor, grade, feather, blur the background, tracked text')
+    .description('Free, instant looks: recolor, grade, feather, blur the background, tracked text or logos')
     .option('--recolor <layer=#hex>', 'Recolor a layer (hex, or a hue 0–360); repeatable', repeat, [] as string[])
     .option('--feather <layer=px>', 'Soften a layer\'s edge; repeatable', repeat, [] as string[])
     .option('--exposure <n>', 'Grade: exposure (-1..1)')
@@ -350,7 +465,12 @@ export function registerVideoLayersCommand(program: Command, deps: { pollMs?: nu
     .option('--layer <layer>', 'Grade this layer instead of the whole frame')
     .option('--blur <amount>', 'Blur the background (0 = off)')
     .option('--keep-sharp <layer>', 'With --blur: keep this layer sharp (repeatable, or comma-separated)', collect, [] as string[])
+    .option('--raw <0..1>', 'Look: flat, ungraded (1 = fully raw)')
+    .option('--palette <preset|#hex,...>', 'Look: grade to a palette (dusk, teal-orange, bleach, kodak, noir-green, pastel) or your colours')
+    .option('--palette-strength <0..1>', 'Look: how strongly the palette applies (default 0.6)')
     .option('--text <surface=text>', 'Text on a tracked surface; repeatable', repeat, [] as string[])
+    .option('--image <surface=image>', 'A logo or picture on a tracked surface instead of text: a local PNG/JPEG/WebP/SVG (uploaded), a run id or a Genfire image URL; repeatable', repeat, [] as string[])
+    .option('--fit <contain|cover|fill>', 'With --image: whole image inside (default), fill the surface (cropped), or stretch')
     .option('--clear <layer|all>', 'Clear a layer\'s looks, or everything; repeatable', repeat, [] as string[])
     .option('--changes <json>', 'Declarative changes as JSON (see docs/video-layers/API.md)')
     .option('-f, --file <path>', 'A JSON file: {"changes": [...]} or a whole live_ops document')
@@ -362,8 +482,13 @@ export function registerVideoLayersCommand(program: Command, deps: { pollMs?: nu
         try { doc = JSON.parse(readFileSync(opts.file, 'utf8')); } catch { throw new CliError(`Could not read JSON from ${opts.file}.`, 'invalid_argument'); }
         body = doc && typeof doc === 'object' && ('changes' in doc || 'live_ops' in doc) ? doc : { live_ops: doc };
       } else {
-        const changes = liveOpChangesFromFlags({ ...opts, keepSharp: opts.keepSharp });
-        if (!changes.length) throw new CliError('Nothing to change. Pass --recolor, --blur, --text, --clear, --changes or --file.', 'invalid_argument');
+        let changes = liveOpChangesFromFlags({ ...opts, keepSharp: opts.keepSharp });
+        if (!changes.length) throw new CliError('Nothing to change. Pass --recolor, --blur, --text, --image, --clear, --changes or --file.', 'invalid_argument');
+        if (changes.some((c) => c.op === 'text' && typeof c.image === 'string')) {
+          const { resolveMediaInput } = await import('../runHelpers.js');
+          const client = await createClient();
+          changes = await uploadLocalImages(changes, async (path) => (await resolveMediaInput(client, path)).url);
+        }
         body = { changes };
       }
       if (opts.versionId) body.version_id = opts.versionId;
@@ -391,8 +516,11 @@ export function registerVideoLayersCommand(program: Command, deps: { pollMs?: nu
       .option('--dx <n>', 'Move: fraction of the frame width')
       .option('--dy <n>', 'Move: fraction of the frame height')
       .option('--scale <n>', 'Move: scale')
+      .option('--anchor <clip|frame>', 'Move: scale about one point for the clip (clip, default) or about the layer in every frame (frame)')
       .option('--speed <n>', 'Retime: e.g. 0.5')
+      .option('--target <layer|background>', 'Retime: the layer (default) or everything except it (background)')
       .option('--model <omni|kling>', 'Restyle engine')
+      .option('--year <year>', 'Restyle: the shot as if filmed in this year, 1850–2200 (works without --prompt)')
       .option('--version-id <versionId>', 'Version to edit (default: current)'),
     true,
   ).action(async (projectId: string, kind: string, opts: PaidOpts & Record<string, any>) => {
