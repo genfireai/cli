@@ -25,6 +25,7 @@ import { registerInfluencersCommand } from './commands/influencers.js';
 import { registerElementsCommand } from './commands/elements.js';
 import { registerBrandsCommand } from './commands/brands.js';
 import { registerGamesCommand } from './commands/games.js';
+import { registerClipsCommand } from './commands/clips.js';
 import { registerVoicesCommand } from './commands/voices.js';
 import { registerMusicVocalsCommands } from './commands/musicVocals.js';
 import { registerMusicVideosCommand } from './commands/music-videos.js';
@@ -88,6 +89,7 @@ async function main(): Promise<void> {
   registerElementsCommand(program);
   registerBrandsCommand(program);
   registerGamesCommand(program);
+  registerClipsCommand(program); // hidden while clipStudioV1 is admins-only
   registerVoicesCommand(program);
   registerMusicVocalsCommands(program);
   registerMusicVideosCommand(program);
