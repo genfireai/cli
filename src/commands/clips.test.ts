@@ -17,6 +17,7 @@ import {
   opsFromFlags,
   optionsFromFlags,
   parseTimeMs,
+  rangeFromFlags,
   readSpecs,
   registerClipsCommand,
   sourceFieldsFor,
@@ -133,8 +134,10 @@ test('create: link + flags → one POST with snake_case options and an Idempoten
     brain: 'genfire',
     options: {
       count: 8, length: 'short', layout: 'facecam_gameplay', captions: { preset: 'karaoke', position: 'middle' },
-      hook_overlay: false, remove_fillers: false, platform: 'youtube_shorts', range: { start_ms: 60_000, end_ms: 1_800_000 },
+      hook_overlay: false, remove_fillers: false, platform: 'youtube_shorts',
     },
+    // --from/--to = "Process only part": top-level, so only that part is processed and billed.
+    range: { start_ms: 60_000, end_ms: 1_800_000 },
     rights_confirmed: true,
     idempotency_key: 'k-1',
   });
@@ -159,6 +162,22 @@ test('create --agent from a local file uploads it first; --wait follows the proj
   assert.equal(calls[2].body.idempotency_key, calls[2].headers['Idempotency-Key']);
   assert.ok(calls.slice(3).every((c) => c.method === 'GET' && c.url === `${BASE}/clips/projects/cp_1`));
   assert.match(out, /Waiting for your Clip Specs: genfire clips read cs_1 --page 1/);
+});
+
+test('--from/--to: either alone works (to the end / from the start); quote and ingest send the part', async () => {
+  assert.equal(rangeFromFlags({}), undefined);
+  assert.deepEqual(rangeFromFlags({ from: '1:00:00' }), { start_ms: 3_600_000 });
+  assert.deepEqual(rangeFromFlags({ to: '90' }), { end_ms: 90_000 });
+  assert.deepEqual(rangeFromFlags({ from: '3600s', to: '2:30:00' }), { start_ms: 3_600_000, end_ms: 9_000_000 });
+  assert.throws(() => rangeFromFlags({ from: 'soon' }), (e: any) => e.code === 'invalid_argument');
+  const q = await runCli(['clips', 'quote', '--from', '1:00:00', '--to', '2:30:00'], () => quote);
+  assert.deepEqual(q.calls[0].body, { brain: 'genfire', range: { start_ms: 3_600_000, end_ms: 9_000_000 } });
+  const q2 = await runCli(['clips', 'quote', '--duration', '3:00:00', '--from', '1:00:00'], () => quote);
+  assert.deepEqual(q2.calls[0].body, { brain: 'genfire', duration_ms: 10_800_000, range: { start_ms: 3_600_000 } });
+  const ing = await runCli(['clips', 'ingest', 'https://vimeo.com/1', '--from', '10:00'], () => ({ id: 'cs_1', status: 'queued', title: '', duration_ms: null, progress: { pct: 0, message: 'Queued' } }));
+  assert.deepEqual(ing.calls[0].body, { url: 'https://vimeo.com/1', range: { start_ms: 600_000 } });
+  const src = await runCli(['clips', 'source', 'cs_1'], () => ({ id: 'cs_1', status: 'ready', title: 'Ep 12', duration_ms: 1_800_000, range: { start_ms: 3_600_000, end_ms: 5_400_000 }, progress: { pct: 100, message: '' } }));
+  assert.match(src.out, /part\s+1:00:00[^\n]*1:30:00/);
 });
 
 test('quote, ingest, source, search and projects hit the right routes', async () => {
@@ -263,7 +282,7 @@ test('download: finals where rendered, else drafts, named by rank and title', as
 
 test('flags with fixed vocabularies refuse a typo before any request', async () => {
   assert.throws(() => optionsFromFlags({ length: 'medium' }), (e: any) => e.code === 'invalid_argument');
-  assert.throws(() => optionsFromFlags({ from: '1:00' }), (e: any) => e.code === 'invalid_argument');
+  assert.equal(optionsFromFlags({ from: '1:00', to: '2:00' }), undefined, 'the part is never options.range');
   assert.equal(optionsFromFlags({}), undefined);
   assert.deepEqual(optionsFromFlags({ captions: false, aspect: '16x9' }), { aspect: '16:9', captions: { enabled: false } });
 });
@@ -425,6 +444,19 @@ test('broll: list, add (link or local file), get --wait and rm hit the B-roll ro
   assert.match(rm.out, /Deleted B-roll cs_br1/);
   const del = await runCli(['clips', 'broll', 'delete', 'cs_br1'], () => ({ ok: true }));
   assert.equal(del.calls[0].method, 'DELETE');
+});
+
+test('delete-source: DELETE /clips/sources/{id}; says clips stay; rm-source is the same; a bad id never leaves', async () => {
+  const removed = { id: 'cs_1', status: 'removed', title: 'Talk', duration_ms: 600_000, progress: { pct: 100, message: 'Removed' }, stats: null, removed_at: '2026-11-29T00:00:00.000Z', removed_reason: 'user', keep_until: null };
+  const del = await runCli(['clips', 'delete-source', 'cs_1'], () => removed);
+  assert.deepEqual(del.calls.map((c) => `${c.method} ${c.url}`), [`DELETE ${BASE}/clips/sources/cs_1`]);
+  assert.match(del.out, /Deleted the video files of cs_1/);
+  assert.match(del.out, /Clips and exports stay/);
+  const rm = await runCli(['clips', 'rm-source', 'cs_1'], () => removed);
+  assert.equal(rm.calls[0].method, 'DELETE');
+  await assert.rejects(runCli(['clips', 'delete-source', '../x'], () => removed));
+  const kept = await runCli(['clips', 'source', 'cs_1'], () => ({ ...removed, status: 'ready', removed_at: null, removed_reason: null, keep_until: '2026-12-29T00:00:00.000Z' }));
+  assert.match(kept.out, /until 2026-12-29/);
 });
 
 test('broll generate: without --yes it quotes (quote_only) and starts nothing; --yes posts once under a key', async () => {

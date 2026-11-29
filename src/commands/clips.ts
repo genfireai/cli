@@ -73,6 +73,12 @@ interface SourceView {
   id: string; status: string; title: string; duration_ms: number | null; language?: string | null;
   progress: { pct: number; message: string }; stats?: { words: number; speakers: number; shots: number; pages: number; speech_wpm: number } | null;
   engine_credits?: number; error?: string | null;
+  /** "Process only part": the window of the original video this source holds (null = all of it). */
+  range?: { start_ms: number; end_ms: number } | null;
+  /** Set once the video files were removed (status 'removed'): by the user, or unused for 30 days. */
+  removed_at?: string | null; removed_reason?: 'user' | 'idle' | null;
+  /** When an unused video's files are removed (ISO); null when not ready. */
+  keep_until?: string | null;
 }
 interface ProjectView {
   id: string; source_id: string; title: string; brain: string; status: string; stage?: string;
@@ -215,6 +221,20 @@ function polishFromFlags(opts: { zoom?: string; emoji?: boolean; progressBar?: b
   return Object.keys(p).length ? p : undefined;
 }
 
+/**
+ * `--from` / `--to` → the top-level `range` of POST /v1/clips/projects, /sources
+ * and /quote ("Process only part": only that part is processed and billed), in
+ * ms of the original video (exported for the tests). Either alone works: no
+ * --to runs to the end, no --from starts at 0. The API adapts odd windows.
+ */
+export function rangeFromFlags(opts: { from?: string; to?: string }): { start_ms?: number; end_ms?: number } | undefined {
+  if (opts.from === undefined && opts.to === undefined) return undefined;
+  return {
+    ...(opts.from !== undefined ? { start_ms: parseTimeMs(opts.from, '--from') } : {}),
+    ...(opts.to !== undefined ? { end_ms: parseTimeMs(opts.to, '--to') } : {}),
+  };
+}
+
 /** The snake_case `options` of POST /v1/clips/projects the flags describe (exported for the tests). */
 export function optionsFromFlags(opts: ClipCreateFlags): Record<string, unknown> | undefined {
   const o: Record<string, unknown> = {};
@@ -245,11 +265,6 @@ export function optionsFromFlags(opts: ClipCreateFlags): Record<string, unknown>
   if (platform) o.platform = platform;
   if (opts.prompt) o.prompt = opts.prompt;
   if (opts.language) o.language = opts.language.trim().toLowerCase();
-  if (opts.from !== undefined || opts.to !== undefined) {
-    const start = opts.from !== undefined ? parseTimeMs(opts.from, '--from') : 0;
-    if (opts.to === undefined) throw new CliError('--from needs --to (the end of the window to clip).', 'invalid_argument');
-    o.range = { start_ms: start, end_ms: parseTimeMs(opts.to, '--to') };
-  }
   const polish = polishFromFlags(opts);
   if (polish) o.polish = polish;
   const backdropPosition = brollPosition(opts.backdropPosition, '--backdrop-position');
@@ -452,9 +467,12 @@ function printSource(s: SourceView): void {
   process.stdout.write(`${bold(s.title || s.id)} ${dim(s.id)}\n`);
   process.stdout.write(`  status   ${s.status === 'ready' ? green(s.status) : s.status === 'failed' ? yellow(s.status) : s.status}${SOURCE_WORKING.has(s.status) ? dim(` (${progressLabel(s)})`) : ''}\n`);
   if (s.duration_ms) process.stdout.write(`  length   ${formatMs(s.duration_ms)}\n`);
+  if (s.range) process.stdout.write(`  part     ${formatMs(s.range.start_ms)}–${formatMs(s.range.end_ms)} of the original ${dim('(times in this source count from its start)')}\n`);
   if (s.stats) process.stdout.write(`  text     ${s.stats.pages} page${s.stats.pages === 1 ? '' : 's'} · ${s.stats.words} words · ${s.stats.speakers} speaker${s.stats.speakers === 1 ? '' : 's'} · ${s.stats.shots} shots\n`);
   if (typeof s.engine_credits === 'number') process.stdout.write(`  charged  ${s.engine_credits} credits (engine)\n`);
   if (s.error) process.stdout.write(`  ${yellow(s.error)}\n`);
+  if (s.status === 'ready' && s.keep_until) process.stdout.write(`  kept     until ${s.keep_until.slice(0, 10)} ${dim('(an unused video is removed after 30 days; clips stay)')}\n`);
+  if (s.status === 'removed') process.stdout.write(`  ${yellow(`The video files were removed${s.removed_reason === 'idle' ? ' (unused for 30 days)' : ''}. Clips and exports stay; edits and new exports need the video again.`)}\n`);
   if (s.status === 'ready') process.stdout.write(`${dim(`Read it: genfire clips read ${s.id} --page 1`)}\n`);
 }
 
@@ -566,11 +584,15 @@ export function registerClipsCommand(program: Command, deps: { pollMs?: number }
     .option('--source <sourceId>', 'An ingested source (its engine part is already paid)')
     .option('--duration <time>', 'The video\'s length: 1:02:00, 3720s, 62:00')
     .option('--agent', 'Your agent picks the clips (engine only, no brain charge)')
-    .action(async (opts: { source?: string; duration?: string; agent?: boolean }) => {
-      if (!opts.source && !opts.duration) throw new CliError('Pass --duration (the video\'s length) or --source (an ingested source id).', 'invalid_argument');
+    .option('--from <time>', 'Price only part: from here (with --to, or --duration for "to the end")')
+    .option('--to <time>', 'Price only part: up to here')
+    .action(async (opts: { source?: string; duration?: string; agent?: boolean; from?: string; to?: string }) => {
+      if (!opts.source && !opts.duration && opts.to === undefined) throw new CliError('Pass --duration (the video\'s length), --from/--to (the part), or --source (an ingested source id).', 'invalid_argument');
       const body: Record<string, unknown> = { brain: opts.agent ? 'agent' : 'genfire' };
       if (opts.source) body.source_id = opts.source;
       if (opts.duration) body.duration_ms = parseTimeMs(opts.duration, '--duration');
+      const range = rangeFromFlags(opts);
+      if (range) body.range = range;
       const q = await publicApiRequest<QuoteView>('POST', '/clips/quote', { body });
       printResult(q, () => printQuote(q));
     });
@@ -592,8 +614,8 @@ export function registerClipsCommand(program: Command, deps: { pollMs?: number }
     .option('--platform <platform>', `${CLIP_PLATFORMS.join(' | ')}`)
     .option('-p, --prompt <text>', 'Direction in your words ("only the parts about pricing")')
     .option('--language <code>', 'Spoken language (en, es, …) or auto (default)')
-    .option('--from <time>', 'Only clip from here (with --to)')
-    .option('--to <time>', 'Only clip up to here')
+    .option('--from <time>', 'Process only part: start here (1:00:00, 3600s). Only that part is processed and billed')
+    .option('--to <time>', 'Process only part: stop here (default: the end of the video)')
     .option('--zoom <style>', 'Motion polish: off | cuts (reframe at each jump cut) | dynamic (default: cuts + punch-ins on emphasis)')
     .option('--emoji', 'Pop-up emoji on emphasis beats (default off)')
     .option('--progress-bar', 'A thin progress bar along the top edge (default off)')
@@ -601,16 +623,20 @@ export function registerClipsCommand(program: Command, deps: { pollMs?: number }
     .option('--backdrop <brollId>', 'Split screen in every clip: this B-roll (from `genfire clips broll add`) beside the speaker, muted and looping (free)')
     .option('--backdrop-position <pos>', 'With --backdrop: bottom (default) | top, where the B-roll sits')
     .option('--rights', 'Confirm you own the video or may use it')
+    .option('--team <teamId>', 'Bill a workspace credit pool instead of your own balance: the engine, the brain and this project\'s later finals (ids: genfire workspaces list)')
     .option('--key <key>', 'Idempotency key (a retry with the same key returns the same project, never a second charge)')
     .option('-w, --wait', 'Wait until the clips are ready (or, with --agent, until the source is ready for your specs)')
     .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 3600)')
-    .action(async (video: string, opts: ClipCreateFlags & { key?: string; wait?: boolean; timeout?: string }) => {
+    .action(async (video: string, opts: ClipCreateFlags & { team?: string; key?: string; wait?: boolean; timeout?: string }) => {
       const options = optionsFromFlags(opts);
       const source = await resolveSource(video);
       const key = opts.key || `cli_clips_${randomUUID()}`;
       const body: Record<string, unknown> = { ...source, brain: opts.agent ? 'agent' : 'genfire' };
       if (options) body.options = options;
+      const range = rangeFromFlags(opts);
+      if (range) body.range = range;
       if (opts.rights) body.rights_confirmed = true;
+      if (opts.team?.trim()) body.team_id = opts.team.trim();
       body.idempotency_key = key;
       const p = await publicApiRequest<ProjectView>('POST', '/clips/projects', { body, idempotencyKey: key });
       await finishProject(p, opts, pollMs, `Started ${bold(p.id)}${dim(` (retry key ${key})`)}`);
@@ -620,15 +646,21 @@ export function registerClipsCommand(program: Command, deps: { pollMs?: number }
     .description('Prepare a video\'s transcript, shots and frames without a project (bills the engine once per source)')
     .option('--language <code>', 'Spoken language (en, es, …) or auto (default)')
     .option('--rights', 'Confirm you own the video or may use it')
+    .option('--team <teamId>', 'Bill the engine charge to a workspace credit pool instead of your own balance')
+    .option('--from <time>', 'Ingest only part: start here (1:00:00, 3600s). Only that part is billed')
+    .option('--to <time>', 'Ingest only part: stop here (default: the end of the video)')
     .option('--key <key>', 'Idempotency key')
     .option('-w, --wait', 'Wait until the source is ready')
     .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 3600)')
-    .action(async (video: string, opts: { language?: string; rights?: boolean; key?: string; wait?: boolean; timeout?: string }) => {
+    .action(async (video: string, opts: { language?: string; rights?: boolean; team?: string; from?: string; to?: string; key?: string; wait?: boolean; timeout?: string }) => {
       const source = await resolveSource(video, false);
       const key = opts.key || `cli_clips_${randomUUID()}`;
       const body: Record<string, unknown> = { ...source };
       if (opts.language) body.language = opts.language.trim().toLowerCase();
       if (opts.rights) body.rights_confirmed = true;
+      if (opts.team?.trim()) body.team_id = opts.team.trim();
+      const range = rangeFromFlags(opts);
+      if (range) body.range = range;
       const s = await publicApiRequest<SourceView>('POST', '/clips/sources', { body, idempotencyKey: key });
       const done = opts.wait ? await waitFor<SourceView>(sourcePath(s.id), sourceSettled, progressLabel, int(opts.timeout, '--timeout') ?? 3600, pollMs) : s;
       printResult(done, () => {
@@ -647,6 +679,17 @@ export function registerClipsCommand(program: Command, deps: { pollMs?: number }
         ? await waitFor<SourceView>(sourcePath(sourceId), sourceSettled, progressLabel, int(opts.timeout, '--timeout') ?? 3600, pollMs)
         : await publicApiRequest<SourceView>('GET', sourcePath(sourceId));
       printResult(s, () => printSource(s));
+    });
+
+  clips.command('delete-source <sourceId>')
+    .alias('rm-source')
+    .description('Delete a source\'s video files (clips, drafts and finals stay; edits and new exports stop)')
+    .action(async (sourceId: string) => {
+      const s = await publicApiRequest<SourceView>('DELETE', sourcePath(sourceId));
+      printResult(s, () => {
+        process.stdout.write(`${green('✓')} Deleted the video files of ${sourceId}\n`);
+        printSource(s);
+      });
     });
 
   clips.command('read <sourceId>')
