@@ -41,6 +41,41 @@ export function parseStemVariation(value: string | undefined): (typeof STEM_VARI
   return parseOneOf(v, '--stems', STEM_VARIATIONS);
 }
 
+export interface StemSplitFlags {
+  stems?: string;
+  model?: string;
+  prompt?: string;
+  title?: string;
+  format?: string;
+  sampleRate?: string;
+  team?: string;
+  quote?: string;
+}
+
+/**
+ * The POST /v1/audio/stem-separations body. `--model speech.seed_audio_1_5`
+ * switches the engine: it names its own tracks (steered by `--prompt`), so the
+ * API ignores `stem_variation` there. Pure, so the wire shape is testable.
+ */
+export function buildStemSplitBody(audioUrl: string, flags: StemSplitFlags): Record<string, unknown> {
+  const variation = parseStemVariation(flags.stems);
+  const sampleRate = flags.sampleRate === undefined ? undefined : Number(flags.sampleRate);
+  if (sampleRate !== undefined && !Number.isFinite(sampleRate)) {
+    throw new CliError(`Invalid --sample-rate: ${flags.sampleRate}`, 'invalid_arguments');
+  }
+  return {
+    audio_url: audioUrl,
+    ...(variation ? { stem_variation: variation } : {}),
+    ...(flags.model ? { model: flags.model } : {}),
+    ...(flags.prompt ? { prompt: flags.prompt } : {}),
+    ...(flags.title ? { title: flags.title } : {}),
+    ...(flags.format ? { output_format: flags.format } : {}),
+    ...(sampleRate !== undefined ? { sample_rate: sampleRate } : {}),
+    ...(flags.team ? { team_id: flags.team } : {}),
+    ...(flags.quote ? { quote_token: flags.quote } : {})
+  };
+}
+
 export interface VocalCreateFlags {
   genre: string;
   kind?: string;
@@ -73,7 +108,7 @@ export function buildVocalCreateBody(name: string, trackUrls: string[], flags: V
   };
 }
 
-function printEstimate(estimate: any): void {
+export function printEstimate(estimate: any): void {
   printResult(estimate, () => {
     process.stdout.write(`${bold(String(estimate.capability ?? ''))}\n`);
     process.stdout.write(`${dim('Cost:')}     ${cyan(String(estimate.credits))} credits\n`);
@@ -88,7 +123,7 @@ function printEstimate(estimate: any): void {
   });
 }
 
-async function resolveAll(inputs: string[]): Promise<string[]> {
+export async function resolveAll(inputs: string[]): Promise<string[]> {
   if (inputs.every((input) => /^https?:\/\//i.test(input))) return inputs;
   const client = await createClient();
   const urls: string[] = [];
@@ -192,14 +227,15 @@ function registerVocals(program: Command): void {
 function registerStems(program: Command): void {
   const stems = program
     .command('stems')
-    .description('Split a song into stems (vocals + instrumental, or six stems)');
+    .description('Split a song into stems (vocals + instrumental, or six stems) — or any audio into named tracks with -m speech.seed_audio_1_5');
 
   stems
     .command('estimate')
     .description('Quote a stem separation, per second of the source. Free — returns a quote_token for `split --quote`')
     .option('-d, --duration <seconds>', 'Source length in seconds')
     .option('--audio <urlOrPath>', 'The song (measured server-side) instead of --duration')
-    .action(async (opts: { duration?: string; audio?: string }) => {
+    .option('-m, --model <model>', 'speech.seed_audio_1_5 prices Seed Audio 1.5 stems (its own per-second rate); omit for the default splitter')
+    .action(async (opts: { duration?: string; audio?: string; model?: string }) => {
       if (!opts.duration && !opts.audio) throw new CliError('Pass --duration or --audio.', 'missing_duration');
       let body: Record<string, unknown>;
       if (opts.duration) {
@@ -209,6 +245,7 @@ function registerStems(program: Command): void {
       } else {
         body = { audio_url: (await resolveAll([opts.audio as string]))[0] };
       }
+      if (opts.model) body.model = opts.model;
       printEstimate(await publicApiRequest('POST', '/audio/stem-separations/estimate-cost', { body }));
     });
 
@@ -216,35 +253,32 @@ function registerStems(program: Command): void {
     .command('split <audio>')
     .description('Separate a song (URL, local file or run id) into stems. BILLED per second of the source')
     .option('--stems <variation>', 'six (vocals, drums, bass, guitar, piano, other — default) | two (vocals + instrumental)')
+    .option('-m, --model <model>', 'speech.seed_audio_1_5 = Seed Audio 1.5: the model picks and names the tracks (speakers, effects, music); wav/mp3, 2–360 s. --stems does not apply')
+    .option('--prompt <text>', 'With -m speech.seed_audio_1_5: which tracks to split out and how to describe them')
     .option('--title <title>', 'Title for the saved stems')
-    .option('--format <format>', 'Output format')
+    .option('--format <format>', 'Output format (Seed Audio 1.5: mp3 | wav | pcm | ogg_opus)')
+    .option('--sample-rate <hz>', 'Output sample rate in Hz (Seed Audio 1.5 only)')
     .option('-o, --output <dir>', 'Directory to save the stems in; defaults to cwd')
     .option('--no-download', "Don't download the stems; only print the URLs")
     .option('--team <teamId>', 'Bill this run to a workspace credit pool instead of your own balance')
     .option('--quote <token>', 'A quote_token from `genfire stems estimate`')
     .action(async (audio: string, opts: {
-      stems?: string; title?: string; format?: string; output?: string; download: boolean;
-      team?: string; quote?: string;
+      stems?: string; model?: string; prompt?: string; title?: string; format?: string; sampleRate?: string;
+      output?: string; download: boolean; team?: string; quote?: string;
     }) => {
-      const variation = parseStemVariation(opts.stems);
+      // Flags are checked before anything uploads.
+      buildStemSplitBody('', opts);
       const [audioUrl] = await resolveAll([audio]);
       const run = await publicApiRequest<any>('POST', '/audio/stem-separations', {
-        body: {
-          audio_url: audioUrl,
-          ...(variation ? { stem_variation: variation } : {}),
-          ...(opts.title ? { title: opts.title } : {}),
-          ...(opts.format ? { output_format: opts.format } : {}),
-          ...(opts.team ? { team_id: opts.team } : {}),
-          ...(opts.quote ? { quote_token: opts.quote } : {})
-        },
+        body: buildStemSplitBody(audioUrl, opts),
         idempotencyKey: randomUUID()
       });
-      const stemRows: Array<{ name?: string; audio_url?: string }> = Array.isArray(run?.output?.stems) ? run.output.stems : [];
+      const stemRows: Array<{ name?: string; description?: string; audio_url?: string }> = Array.isArray(run?.output?.stems) ? run.output.stems : [];
       const written = opts.download && stemRows.length > 0
         ? await downloadOutputs(
           stemRows
             .filter((s) => typeof s.audio_url === 'string')
-            .map((s, i) => ({ url: s.audio_url as string, suggestedName: `${String(s.name || `stem-${i + 1}`).replace(/[^a-z0-9_-]+/gi, '_')}${extOf(s.audio_url as string)}` })),
+            .map((s, i) => ({ url: s.audio_url as string, suggestedName: stemFileName(stemRows, i) })),
           // A directory, never a single file path: there is more than one stem.
           opts.output ?? process.cwd()
         )
@@ -254,13 +288,30 @@ function registerStems(program: Command): void {
           process.stdout.write(`${dim('Run')} ${run?.id ?? ''} ${dim(`(${run?.status ?? 'unknown'})`)}\n`);
           return;
         }
-        printTable(stemRows.map((s) => ({ stem: s.name ?? '', url: s.audio_url ?? '' })), ['stem', 'url']);
+        // Seed Audio 1.5 describes each track it found; the default splitter does not.
+        const described = stemRows.some((s) => typeof s.description === 'string' && s.description);
+        printTable(
+          stemRows.map((s) => ({ stem: s.name ?? '', ...(described ? { description: s.description ?? '' } : {}), url: s.audio_url ?? '' })),
+          described ? ['stem', 'description', 'url'] : ['stem', 'url']
+        );
         for (const path of written) process.stdout.write(`${green('✓')} ${path}\n`);
       });
     });
 }
 
-function extOf(url: string): string {
+/**
+ * File name for stem `index`. Seed Audio 1.5 can return two tracks of the same
+ * type (two speakers), so a repeated name gets its position appended instead
+ * of one download overwriting the other.
+ */
+export function stemFileName(stems: Array<{ name?: string; audio_url?: string }>, index: number): string {
+  const safe = (i: number) => String(stems[i]?.name || `stem-${i + 1}`).replace(/[^a-z0-9_-]+/gi, '_');
+  const base = safe(index);
+  const repeated = stems.some((_, i) => i !== index && safe(i) === base);
+  return `${repeated ? `${base}-${index + 1}` : base}${extOf(String(stems[index]?.audio_url ?? ''))}`;
+}
+
+export function extOf(url: string): string {
   try {
     const match = /\.[a-z0-9]{2,5}$/i.exec(new URL(url).pathname);
     return match ? match[0].toLowerCase() : '.mp3';

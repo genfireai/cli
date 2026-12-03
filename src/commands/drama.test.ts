@@ -1,0 +1,249 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Command } from 'commander';
+import {
+  DRAMA_JOB_KINDS,
+  jobCommand,
+  jobFromFlags,
+  registerDramaCommand,
+  stepCommand,
+  updateBodyFromFlags,
+} from './drama.js';
+
+// Drama goes straight through publicApiRequest (the pinned SDK has no Drama
+// methods), so these drive the real commander wiring against a stubbed fetch
+// and pin method, path, headers and body. Nothing reaches the network.
+
+interface Captured { url: string; method: string; body: any; headers: Record<string, string> }
+
+async function runCli(argv: string[], reply: (c: Captured) => unknown): Promise<{ calls: Captured[]; out: string }> {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GENFIRE_API_KEY;
+  const originalBase = process.env.GENFIRE_API_BASE_URL;
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  const originalErr = process.stderr.write.bind(process.stderr);
+  const calls: Captured[] = [];
+  let out = '';
+  process.env.GENFIRE_API_KEY = 'test-key';
+  process.env.GENFIRE_API_BASE_URL = 'https://api.example.test/v1';
+  globalThis.fetch = (async (url: string, init: RequestInit = {}) => {
+    const raw = init.body;
+    const c: Captured = {
+      url: String(url),
+      method: String(init.method ?? 'GET'),
+      body: typeof raw === 'string' ? JSON.parse(raw) : raw,
+      headers: (init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : (init.headers ?? {})) as Record<string, string>,
+    };
+    calls.push(c);
+    return new Response(JSON.stringify(reply(c)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  // The test runner reports to the parent over stdout (as Buffers): capture only
+  // the CLI's own string output and pass everything else through.
+  (process.stdout as any).write = (chunk: any, ...rest: any[]) => {
+    if (typeof chunk === 'string') { out += chunk; return true; }
+    return originalWrite(chunk, ...rest);
+  };
+  (process.stderr as any).write = (chunk: any, ...rest: any[]) => (typeof chunk === 'string' ? true : originalErr(chunk, ...rest));
+  try {
+    const program = new Command().exitOverride();
+    registerDramaCommand(program, { pollMs: 1 });
+    await program.parseAsync(argv, { from: 'user' });
+  } finally {
+    (process.stdout as any).write = originalWrite;
+    (process.stderr as any).write = originalErr;
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GENFIRE_API_KEY;
+    else process.env.GENFIRE_API_KEY = originalKey;
+    if (originalBase === undefined) delete process.env.GENFIRE_API_BASE_URL;
+    else process.env.GENFIRE_API_BASE_URL = originalBase;
+  }
+  return { calls, out };
+}
+
+const BASE = 'https://api.example.test/v1';
+
+function drama(over: Record<string, unknown> = {}) {
+  return {
+    object: 'drama', id: 'drm_1', title: 'Last Light', logline: '', status: 'cast', url: 'https://genfire.ai/dashboard/drama/drm_1',
+    analysis: { status: 'done', stage: 'done', progress: 100, episodes_done: 3, episodes_total: 3, error: null },
+    settings: {}, spent_credits: 0,
+    job: { running: false, kind: null, stage: null, done: 0, total: 0, error: null, stop_requested: false, skipped: [] },
+    cast: [{ id: 'c_1', kind: 'character', name: 'HENRY', role: 'keeper', optional: false, face_chosen: false, face_options: [], voice_ready: null, looks: [] }],
+    episodes: [{ id: 'ep_1', index: 1, title: 'The Letter', plan_status: 'none', seconds: 60, clip_count: 0, clips_ready: 0, clips_failed: 0, film_url: null }],
+    next_steps: [{ action: 'generate_faces', billable: true, job: { kind: 'faces' } }],
+    ...over,
+  };
+}
+const quote = (total: number, job: Record<string, unknown>) => ({ object: 'drama_cost_estimate', job, lines: [], total, estimated: false, free: [] });
+
+test('drama is hidden and has the full verb set', () => {
+  const program = new Command();
+  registerDramaCommand(program);
+  const cmd = program.commands.find((c) => c.name() === 'drama')!;
+  assert.ok(cmd);
+  assert.equal((cmd as any)._hidden, true);
+  assert.deepEqual(cmd.commands.map((c) => c.name()), ['create', 'list', 'get', 'episode', 'estimate', 'run', 'update', 'stop', 'export']);
+});
+
+test('create from a text script posts the script once, under an Idempotency-Key; --key wins', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drama-cli-'));
+  const file = join(dir, 'last-light.fountain');
+  writeFileSync(file, 'INT. LIGHTHOUSE - NIGHT\n\nHENRY\nWho still writes letters?\n');
+  const { calls } = await runCli(
+    ['drama', 'create', file, '--style', 'neo-noir', '--aspect', '16:9', '--engine', 'fast', '--quality', '720p', '--episodes', '3', '--episode-seconds', '90'],
+    () => drama(),
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, `${BASE}/dramas`);
+  assert.deepEqual(calls[0].body, {
+    script: 'INT. LIGHTHOUSE - NIGHT\n\nHENRY\nWho still writes letters?',
+    script_name: 'last-light.fountain',
+    style: 'neo-noir', aspect_ratio: '16:9', engine: 'fast', quality: '720p', episode_count: 3, episode_seconds: 90,
+  });
+  assert.ok(calls[0].headers['Idempotency-Key'], 'a fresh key is sent');
+
+  const keyed = await runCli(['drama', 'create', '--idea', 'a keeper finds a letter', '--episodes', 'auto', '--key', 'k-1'], () => drama());
+  assert.deepEqual(keyed.calls[0].body, { idea: 'a keeper finds a letter', episode_count: 'auto' });
+  assert.equal(keyed.calls[0].headers['Idempotency-Key'], 'k-1');
+});
+
+test('create from a PDF uploads it first and sends its URL', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drama-cli-'));
+  const file = join(dir, 'pilot.pdf');
+  writeFileSync(file, '%PDF-1.4 fake');
+  const { calls } = await runCli(['drama', 'create', file], (c) => {
+    if (c.url.endsWith('/uploads')) {
+      return { object: 'upload', upload_url: 'https://storage.example.test/put', asset_url: 'https://cdn.example.test/pilot.pdf', content_type: 'application/pdf', expires_in_seconds: 900 };
+    }
+    if (c.method === 'PUT') return {};
+    return drama();
+  });
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [
+    `POST ${BASE}/uploads`,
+    'PUT https://storage.example.test/put',
+    `POST ${BASE}/dramas`,
+  ]);
+  assert.deepEqual(calls[2].body, { script_url: 'https://cdn.example.test/pilot.pdf', script_name: 'pilot.pdf' });
+});
+
+test('create with no source refuses before any request', async () => {
+  let calls: Captured[] = [];
+  await assert.rejects(async () => { calls = (await runCli(['drama', 'create'], () => drama())).calls; }, (e: any) => e.code === 'missing_source');
+  assert.equal(calls.length, 0);
+});
+
+test('list, get and episode read the right routes; get prints the next-step command', async () => {
+  const list = await runCli(['drama', 'list', '-q', 'last light'], () => ({ object: 'list', data: [] }));
+  assert.deepEqual(list.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas?q=last%20light`]);
+
+  const get = await runCli(['drama', 'get', 'drm_1'], () => drama());
+  assert.deepEqual(get.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas/drm_1`]);
+  assert.ok(get.out.includes(stepCommand('drm_1', drama().next_steps[0])!), 'the suggested job is printed as a command');
+
+  const ep = await runCli(['drama', 'episode', 'drm_1', '2'], () => ({ object: 'drama_episode', id: 'ep_2', index: 2, title: 'x', plan_status: 'ready', film_url: null, clips: [] }));
+  assert.deepEqual(ep.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas/drm_1/episodes/2`]);
+});
+
+test('get --wait polls until the job settles', async () => {
+  let n = 0;
+  const { calls } = await runCli(['drama', 'get', 'drm_1', '--wait'], () => {
+    n += 1;
+    return drama({ job: { running: n < 3, kind: 'cast', stage: 'sheets', done: n, total: 3, error: null, stop_requested: false, skipped: [] } });
+  });
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((c) => c.method === 'GET' && c.url === `${BASE}/dramas/drm_1`));
+});
+
+test('estimate posts the job the flags describe and starts nothing', async () => {
+  const { calls } = await runCli(['drama', 'estimate', 'drm_1', 'clips', '--episode', '2', '--quality', '720P', '--clips', 'k1, k2'], (c) => quote(40, c.body.job));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${BASE}/dramas/drm_1/estimate`);
+  assert.deepEqual(calls[0].body, { job: { kind: 'clips', episode_id: 2, clip_ids: ['k1', 'k2'], quality: '720p' } });
+});
+
+test('run on a paid job without --yes quotes and starts nothing', async () => {
+  const { calls } = await runCli(['drama', 'run', 'drm_1', 'cast'], (c) => quote(120, c.body.job));
+  assert.deepEqual(calls.map((c) => c.url), [`${BASE}/dramas/drm_1/estimate`]);
+});
+
+test('run --yes starts capped at the quoted price, under an Idempotency-Key', async () => {
+  const { calls } = await runCli(['drama', 'run', 'drm_1', 'cast', '--yes'], (c) => (c.url.endsWith('/estimate') ? quote(120, c.body.job) : drama({ job: { ...drama().job, running: true, kind: 'cast' } })));
+  assert.deepEqual(calls.map((c) => c.url), [`${BASE}/dramas/drm_1/estimate`, `${BASE}/dramas/drm_1/jobs`]);
+  assert.deepEqual(calls[1].body, { job: { kind: 'cast' }, max_credits: 120 });
+  assert.ok(calls[1].headers['Idempotency-Key']);
+});
+
+test('run --max-credits skips the client-side quote (the API quotes against the cap); a free job needs no --yes', async () => {
+  const capped = await runCli(['drama', 'run', 'drm_1', 'auto', '--episodes', '1,ep_2', '--max-credits', '50', '--key', 'k-auto'], () => drama());
+  assert.deepEqual(capped.calls.map((c) => c.url), [`${BASE}/dramas/drm_1/jobs`]);
+  assert.deepEqual(capped.calls[0].body, { job: { kind: 'auto', episode_ids: [1, 'ep_2'] }, max_credits: 50 });
+  assert.equal(capped.calls[0].headers['Idempotency-Key'], 'k-auto');
+
+  const free = await runCli(['drama', 'run', 'drm_1', 'plan'], (c) => (c.url.endsWith('/estimate') ? quote(0, c.body.job) : drama()));
+  assert.deepEqual(free.calls.map((c) => c.url), [`${BASE}/dramas/drm_1/estimate`, `${BASE}/dramas/drm_1/jobs`]);
+  assert.deepEqual(free.calls[1].body, { job: { kind: 'plan' }, max_credits: 0 });
+});
+
+test('update PATCHes the flags merged over --patch; nothing to change refuses', async () => {
+  const { calls } = await runCli([
+    'drama', 'update', 'drm_1', '--title', 'Last Light', '--quality', '1080p', '--if-refused', 'skip',
+    '--choose-face', 'c_1=v_2', '--use-take', '2:k_1:t_3', '--use-edit', 'ep_1:ed_0',
+    '--patch', '{"add_look":{"cast_id":"c_1","name":"Storm coat","description":"a soaked oilskin coat"}}',
+  ], () => drama());
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'PATCH');
+  assert.equal(calls[0].url, `${BASE}/dramas/drm_1`);
+  assert.deepEqual(calls[0].body, {
+    add_look: { cast_id: 'c_1', name: 'Storm coat', description: 'a soaked oilskin coat' },
+    title: 'Last Light',
+    settings: { quality: '1080p', blocked_rule: 'skip' },
+    choose_face: { cast_id: 'c_1', version_id: 'v_2' },
+    use_take: { episode_id: 2, clip_id: 'k_1', take_id: 't_3' },
+    use_edit: { episode_id: 'ep_1', edit_id: 'ed_0' },
+  });
+  await assert.rejects(runCli(['drama', 'update', 'drm_1'], () => drama()), (e: any) => e.code === 'nothing_to_change');
+  assert.throws(() => updateBodyFromFlags({ chooseFace: 'c_1' }), (e: any) => e.code === 'invalid_argument');
+});
+
+test('stop and export post to their routes; a bad export kind refuses before any request', async () => {
+  const stop = await runCli(['drama', 'stop', 'drm_1'], () => drama());
+  assert.deepEqual(stop.calls.map((c) => [c.method, c.url, c.body]), [['POST', `${BASE}/dramas/drm_1/stop`, {}]]);
+
+  const exp = await runCli(['drama', 'export', 'drm_1', '--kind', 'episode', '--episode', '1'], () => ({ object: 'drama_export', kind: 'episode', url: 'https://cdn.example.test/e1.mp4', file_name: 'e1.mp4', bytes: 1 }));
+  assert.deepEqual(exp.calls.map((c) => [c.method, c.url, c.body]), [['POST', `${BASE}/dramas/drm_1/export`, { kind: 'episode', episode_id: 1 }]]);
+
+  let calls: Captured[] = [];
+  await assert.rejects(async () => { calls = (await runCli(['drama', 'export', 'drm_1', '--kind', 'trailer'], () => ({}))).calls; }, (e: any) => e.code === 'invalid_export_kind');
+  assert.equal(calls.length, 0);
+});
+
+test('jobFromFlags: revise targets, edit options, unknown kinds', () => {
+  assert.deepEqual(jobFromFlags('revise', { targetCast: 'c_1', targetLook: 'l_2', instruction: 'older' }), { kind: 'revise', instruction: 'older', target: { cast_id: 'c_1', look_id: 'l_2' } });
+  assert.deepEqual(jobFromFlags('revise', { episode: '2', targetClip: 'k_4', instruction: 'slower' }), { kind: 'revise', instruction: 'slower', target: { episode_id: 2, clip_id: 'k_4' } });
+  assert.deepEqual(jobFromFlags('EDIT', { episode: 'ep_1', music: false, subtitles: true }), { kind: 'edit', episode_id: 'ep_1', options: { subtitles: true, music: false } });
+  assert.throws(() => jobFromFlags('trailer', {}), (e: any) => e.code === 'invalid_argument');
+});
+
+test('jobCommand round-trips: the printed command sends the same job', async () => {
+  const jobs: Array<Record<string, unknown>> = [
+    { kind: 'faces', cast_ids: ['c_1', 'c_2'] },
+    { kind: 'cast', look_ids: ['l_1'], redo: true },
+    { kind: 'clips', episode_id: 2, clip_ids: ['k_1'], quality: '1080p' },
+    { kind: 'final', episode_id: 'ep_1', resolution: '4k' },
+    { kind: 'edit', episode_id: 1, options: { tighten: true, music: false } },
+    { kind: 'revise', target: { episode_id: 1, clip_id: 'k_2' }, instruction: 'calmer' },
+    { kind: 'auto', episode_ids: [1, 2] },
+  ];
+  for (const job of jobs) {
+    const line = jobCommand('drm_1', job, 'estimate');
+    // Every value above is shell-safe, so a plain split is the shell's own split.
+    const argv = line.split(' ').slice(1);
+    const { calls } = await runCli(argv, (c) => quote(1, c.body.job));
+    assert.deepEqual(calls[0].body.job, job, line);
+  }
+  assert.ok(DRAMA_JOB_KINDS.every((k) => jobs.some((j) => j.kind === k) || k === 'plan'));
+});

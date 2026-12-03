@@ -149,6 +149,17 @@ export function looksLikePrompt(value: string, exists: (path: string) => boolean
  * got none (the list loses that value). Undefined when no tail reads as a
  * prompt; an error when two do, since which one was meant is a guess.
  */
+/**
+ * `generate speech --audio-url`: how many reference clips ride on the request.
+ * Seed Audio 1.5 (`speech.seed_audio_1_5`) takes 6, every other model 3 — the
+ * same quiet trim the flag has always applied, per model.
+ */
+export function speechReferenceAudioUrls(model: string | undefined, urls: string[] | undefined): string[] | undefined {
+  if (!urls || urls.length === 0) return undefined;
+  const max = /seed[-_ ]?audio[-_ ./]?1[._-]5(?![0-9])/i.test(model ?? '') ? 6 : 3;
+  return urls.slice(0, max);
+}
+
 export function recoverTrailingPrompt(
   prompt: string | undefined,
   opts: object,
@@ -222,12 +233,15 @@ async function buildGrounding(opts: GroundingFlags, resolveMedia: MediaResolver)
 
 // ─── Image ───────────────────────────────────────────────────────────────────
 
-export const IMAGE_QUALITIES = ['low', 'medium', 'high', 'auto'] as const;
+// very_low is image.ideogram_v4_6's alone (backend/src/lib/models/ideogram46.ts);
+// the API refuses it on models whose tiers exclude it.
+export const IMAGE_QUALITIES = ['very_low', 'low', 'medium', 'high', 'auto'] as const;
 // 1.5K / 3K are image.seedream_v55's own tiers (the API refuses them
 // elsewhere); 8K is image.kling_image_v4's.
 export const IMAGE_RESOLUTIONS = ['1K', '1.5K', '2K', '3K', '4K', '8K'] as const;
-// Ideogram 4.5 edits only (image.ideogram_v4_5). The API rejects it on every
-// other model and without a source image, so the CLI checks the value only.
+// Ideogram 4.5 / 4.6 edits only (image.ideogram_v4_5, image.ideogram_v4_6).
+// The API rejects it on every other model and without a source image, so the
+// CLI checks the value only.
 export const IMAGE_EDIT_PRECISIONS = ['regular', 'high'] as const;
 // GPT Image 2.6 (image.gpt_image_26_sunburst / _flare). Mirrored from
 // backend/src/lib/models/gptImage26.ts, which this package cannot import. The
@@ -236,7 +250,9 @@ export const IMAGE_EDIT_PRECISIONS = ['regular', 'high'] as const;
 // jpeg is image.seedream_v55's (backend/src/lib/models/seedream55.ts).
 export const IMAGE_OUTPUT_FORMATS = ['png', 'gif', 'svg', 'jpeg'] as const;
 export const IMAGE_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
-// Seedream 5.5 (image.seedream_v55) only; mirrored from lib/models/seedream55.
+// Seedream 5.5 (image.seedream_v55) and Ideogram 4.6 (image.ideogram_v4_6,
+// which reads transparent | opaque and drops it on a Precise Edit); mirrored
+// from lib/models/seedream55 and lib/models/ideogram46.
 export const IMAGE_BACKGROUNDS = ['auto', 'transparent', 'opaque'] as const;
 const MOODBOARD_STRENGTHS = ['subtle', 'balanced', 'strong'] as const;
 const Z_IMAGE_CONTROL_MODES = ['none', 'canny', 'depth', 'pose'] as const;
@@ -361,7 +377,7 @@ export function addImageRequestOptions(cmd: Command): Command {
     .option('-n, --count <n>', `Number of images, 1-${IMAGE_MAX_COUNT} (default 1). ${KLING_IMAGE4_ALIAS}: 1-9, or with --series the set size, 2-${KLING_IMAGE4_MAX_COUNT} (default 4)`)
     .option(
       '-i, --image <urlOrPath>',
-      `Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 = the source plus up to 4 references; Ideogram Vector = up to 5 references; ${KLING_IMAGE4_ALIAS} = up to 10 together with --element, cited @Image1, @Image2…)`,
+      `Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 / 4.6 = the source plus up to 4 references (3 with --mask); Ideogram Vector = up to 5 references; ${KLING_IMAGE4_ALIAS} = up to 10 together with --element, cited @Image1, @Image2…)`,
       collect,
       [] as string[]
     )
@@ -374,16 +390,16 @@ export function addImageRequestOptions(cmd: Command): Command {
     )
     .option('--elements-file <path>', `${KLING_IMAGE4_ALIAS} elements as a JSON array of { frontal_image_url, reference_image_urls? } (the --element form, from a file; --element entries follow these)`)
     .option('--mask <urlOrPath>', 'Inpaint mask (white = repaint, black = keep), same size as the source. Needs -i. Models with capabilities.masked_inpaint only')
-    .option('-q, --quality <level>', 'Quality tier: low, medium, high, auto (image.gpt_image_2 / image.gpt_image_25_*; image.gpt_image_26_* prices its own ladder, low 4x / medium 20x / high 22x, so quote it with `genfire cost image`) — image.grok_imagine_2 takes low or medium; image.ideogram_v4_5 and image.ideogram_vector take low, medium or high (default medium)')
-    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price; image.kling_image_v4 = 2K, 4K or 8K, default 2K, priced per tier — quote it with `genfire cost image`)')
-    .option('--edit-precision <level>', `Edit precision: ${IMAGE_EDIT_PRECISIONS.join(', ')} (image.ideogram_v4_5 edits with -i only). high = Precise Edit: keeps every pixel the prompt does not name, same price`)
+    .option('-q, --quality <level>', 'Quality tier: very_low, low, medium, high, auto (image.gpt_image_2 / image.gpt_image_25_*; image.gpt_image_26_* prices its own ladder, low 4x / medium 20x / high 22x, so quote it with `genfire cost image`) — image.grok_imagine_2 takes low or medium; image.ideogram_v4_5 and image.ideogram_vector take low, medium or high (default medium); image.ideogram_v4_6 takes very_low, low, medium or high (default medium; very_low is its alone — the cheapest drafts, rendered at 2K at most)')
+    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.ideogram_v4_6 = 1K, 2K or 4K, default 2K, 1K and 2K same price, 4K costs more (text-to-image only: edits and very_low run at 2K); image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price; image.kling_image_v4 = 2K, 4K or 8K, default 2K, priced per tier — quote it with `genfire cost image`)')
+    .option('--edit-precision <level>', `Edit precision: ${IMAGE_EDIT_PRECISIONS.join(', ')} (image.ideogram_v4_5 / image.ideogram_v4_6 edits with -i only). high = Precise Edit: keeps every pixel the prompt does not name, same price`)
     .option('--output-format <format>', `Output: ${IMAGE_OUTPUT_FORMATS.join(', ')}. image.seedream_v55: png or jpeg, same price. image.gpt_image_26_sunburst / image.gpt_image_26_flare: png, gif or svg — gif = ONE animated GIF, billed ×ceil(frames ÷ 6); svg = ONE vector (with -i the edit renders, then is vectorized), plus a vectorizing fee. Both make one output whatever -n says`)
     .option('--reasoning-effort <level>', `How much GPT Image 2.6 plans before drawing: ${IMAGE_REASONING_EFFORTS.join(', ')} (default low — fastest; high is best for dense text and layouts). No extra cost`)
     .option('--complexity <level>', 'Alias of --reasoning-effort (OpenAI\'s name for it)')
     .option('--frame-count <n>', 'GIF frames, 2-16 (default 9; with --output-format gif). At most 12 are sent and billed — the run\'s notes say so')
     .option('--frame-duration-ms <ms>', 'Milliseconds per GIF frame, 20-2000 on a 10 ms grid (default 200; with --output-format gif)')
     .option('--markup <urlOrPath>', 'GPT Image 2.6 edits (with -i): a transparent PNG of circles / arrows / notes drawn over the FIRST image to show what to change (URL, local path or run id). Left out beside --mask')
-    .option('--background <mode>', `Background: ${IMAGE_BACKGROUNDS.join(', ')} (image.seedream_v55 only; default auto). transparent = a PNG with an alpha channel (logos, stickers, cut-outs). Same price`)
+    .option('--background <mode>', `Background: ${IMAGE_BACKGROUNDS.join(', ')} (image.seedream_v55 and image.ideogram_v4_6 only — not on an Ideogram Precise Edit; default auto). transparent = a PNG with an alpha channel (logos, stickers, cut-outs). Same price`)
     .option('--moodboard <moodboardId>', 'Style the image after one of your moodboards (see: genfire moodboards list)')
     .option('--moodboard-strength <level>', `How hard the moodboard steers: ${MOODBOARD_STRENGTHS.join(', ')}`)
     .option('--image-style <id[:scale]>', 'Trained image style (LoRA) from `genfire image-styles list`, optional :scale. Repeat for up to 3. Required by image.flux_lora; also read by the Z-Image Turbo models', collect, [] as string[])
@@ -470,7 +486,7 @@ export async function buildImageRequest(opts: ImageFlags, resolveMedia: MediaRes
     frame_count: num(opts.frameCount, '--frame-count', { int: true }),
     frame_duration_ms: num(opts.frameDurationMs, '--frame-duration-ms'),
     markup_image_url: opts.markup ? await resolveMedia(opts.markup) : undefined,
-    // Seedream 5.5 (not a price input).
+    // Seedream 5.5 / Ideogram 4.6 (not a price input).
     background: opts.background?.trim().toLowerCase(),
     moodboard_id: opts.moodboard,
     moodboard_strength: opts.moodboardStrength?.trim().toLowerCase(),

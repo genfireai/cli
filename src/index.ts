@@ -3,6 +3,8 @@
 import { registerRuntimeCommands } from './commands/runtime.js';
 import { registerBladeCommand } from './commands/blade.js';
 import { registerVideoLayersCommand } from './commands/videoLayers.js';
+import { registerDramaCommand } from './commands/drama.js';
+import { registerMusicVideoStudioCommand } from './commands/musicVideoStudio.js';
 import { Command } from 'commander';
 import { formatError } from './errors.js';
 import { setGlobalFlags } from './output.js';
@@ -28,6 +30,7 @@ import { registerGamesCommand } from './commands/games.js';
 import { registerClipsCommand } from './commands/clips.js';
 import { registerVoicesCommand } from './commands/voices.js';
 import { registerMusicVocalsCommands } from './commands/musicVocals.js';
+import { registerVideoAudioCommands } from './commands/videoAudio.js';
 import { registerMusicVideosCommand } from './commands/music-videos.js';
 import { registerBooksCommand } from './commands/books.js';
 import { registerColoringCommand } from './commands/coloring.js';
@@ -92,8 +95,11 @@ async function main(): Promise<void> {
   registerClipsCommand(program); // hidden while clipStudioV1 is admins-only
   registerVoicesCommand(program);
   registerMusicVocalsCommands(program);
+  registerVideoAudioCommands(program); // Seed Audio 1.5: video-soundtrack, video-translation
   registerMusicVideosCommand(program);
   registerBooksCommand(program);
+  registerDramaCommand(program); // hidden while dramaV1 is off
+  registerMusicVideoStudioCommand(program); // hidden while musicVideoStudioV1 is admins-only
   registerColoringCommand(program);
   registerWebhooksCommand(program);
   registerDocumentsCommand(program);

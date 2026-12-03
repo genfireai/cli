@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Command } from 'commander';
-import { buildVocalCreateBody, parseStemVariation, registerMusicVocalsCommands } from './musicVocals.js';
+import { buildStemSplitBody, buildVocalCreateBody, parseStemVariation, registerMusicVocalsCommands, stemFileName } from './musicVocals.js';
 import { buildMusicExtraFields } from '../generationRequests.js';
 import { CliError } from '../errors.js';
 
@@ -36,6 +36,32 @@ test('stem variation shorthands', () => {
   assert.equal(parseStemVariation('6'), 'six_stems_v1');
   assert.equal(parseStemVariation('SIX_STEMS_V1'), 'six_stems_v1');
   assert.throws(() => parseStemVariation('four'), CliError);
+});
+
+test('stem split body: the default splitter is unchanged; a model and prompt ride along when given', () => {
+  const url = 'https://cdn.example.test/song.mp3';
+  assert.deepEqual(buildStemSplitBody(url, {}), { audio_url: url });
+  assert.deepEqual(
+    buildStemSplitBody(url, { stems: 'two', title: 'Mix', format: 'wav', team: 'team_1', quote: 'q_1' }),
+    { audio_url: url, stem_variation: 'two_stems_v1', title: 'Mix', output_format: 'wav', team_id: 'team_1', quote_token: 'q_1' }
+  );
+  assert.deepEqual(
+    buildStemSplitBody(url, { model: 'speech.seed_audio_1_5', prompt: 'narrator, crowd, music', sampleRate: '44100' }),
+    { audio_url: url, model: 'speech.seed_audio_1_5', prompt: 'narrator, crowd, music', sample_rate: 44100 }
+  );
+  assert.throws(() => buildStemSplitBody(url, { sampleRate: 'hi-fi' }), CliError);
+  assert.throws(() => buildStemSplitBody(url, { stems: 'four' }), CliError);
+});
+
+test('stem file names: two tracks of one type do not overwrite each other', () => {
+  const named = [
+    { name: 'speech', audio_url: 'https://cdn.example.test/a.wav' },
+    { name: 'music', audio_url: 'https://cdn.example.test/b.wav' },
+    { name: 'speech', audio_url: 'https://cdn.example.test/c.wav' },
+  ];
+  const files = named.map((_, i) => stemFileName(named, i));
+  assert.equal(new Set(files).size, 3);
+  assert.equal(files[1], 'music.wav', 'a unique name is kept as it is');
 });
 
 test('music extras: every flag maps to its wire field', () => {

@@ -31,6 +31,7 @@ import {
   draftFinalBody,
   draftFinalPath,
   recoverTrailingPrompt,
+  speechReferenceAudioUrls,
   VIDEO_VARIADIC_FLAGS,
   type SpeechExtraFlags,
   buildMusicExtraFields,
@@ -313,16 +314,16 @@ export function registerGenerateCommands(program: Command): void {
       .command('speech [text]')
       .description('Synthesize speech from text — or a multi-voice dialogue with --dialogue-file (speech.elevenlabs_dialogue_v4, or _v3 via -m)')
   , { fileable: true })
-    .option('--voice-id <id>', 'Voice id to use (required for ElevenLabs models; for speech.seed_audio_1_0 pass a Seed preset name or omit; for speech.gemini_3_8_flash_tts / _lite_tts pass a prebuilt voice name like Kore, Puck or Charon, or omit; for speech.seed_tts_3 pass one of its 520 preset names like stokie_en or kenta_ja, or omit)')
+    .option('--voice-id <id>', 'Voice id to use (required for ElevenLabs models; for speech.seed_audio_1_0 pass a Seed preset name or omit; speech.seed_audio_1_5 has no preset voices — describe the voice in the text or pass --audio-url clips; for speech.gemini_3_8_flash_tts / _lite_tts pass a prebuilt voice name like Kore, Puck or Charon, or omit; for speech.seed_tts_3 pass one of its 520 preset names like stokie_en or kenta_ja, or omit)')
     .option('-m, --model <model>', 'Speech model alias (default speech.elevenlabs_v4_turbo, or speech.elevenlabs_flash_v2_5 past 10,000 characters, with --speed, or for an account-cloned voice; speech.elevenlabs_v4 = most expressive)')
     .option('--voice-name <name>', 'Optional friendly voice name for logs')
     .option('--format <format>', 'Output format, e.g. mp3_44100_128 (Seed Audio: wav|mp3|pcm|ogg_opus; Seed TTS 3.0: mp3|opus)')
-    .option('--audio-url <url...>', 'Reference audio URL(s), up to 3 — reference in the text as @Audio1–@Audio3 (Seed Audio 1.0 only)')
-    .option('--image-url <url>', 'Reference image URL, not combinable with --audio-url (Seed Audio 1.0 only)')
-    .option('--sample-rate <hz>', 'Output sample rate in Hz: 8000|16000|24000|32000|44100|48000 (Seed Audio 1.0 and Seed TTS 3.0 only)')
+    .option('--audio-url <url...>', 'Reference audio URL(s): speech.seed_audio_1_5 up to 6 (wav/mp3, 2–30 s each; say in the text which speaker uses which, in order), speech.seed_audio_1_0 up to 3 (@Audio1–@Audio3 in the text)')
+    .option('--image-url <url>', 'Reference image URL (Seed Audio 1.0 and 1.5; --audio-url wins on 1.5 when both are given)')
+    .option('--sample-rate <hz>', 'Output sample rate in Hz: 8000|16000|24000|32000|44100|48000 (Seed Audio and Seed TTS 3.0 only)')
     .option('--speed <speed>', 'Speaking rate: ElevenLabs 0.7–1.2 (without -m, Flash is used automatically; an explicit v4 model ignores it), Seed Audio and Seed TTS 3.0 0.5–2')
-    .option('--volume <volume>', 'Volume 0.5–2 (Seed Audio 1.0 and Seed TTS 3.0 only)')
-    .option('--pitch <semitones>', 'Pitch shift in semitones -12..12 (Seed Audio 1.0 and Seed TTS 3.0 only)')
+    .option('--volume <volume>', 'Volume 0.5–2 (Seed Audio and Seed TTS 3.0 only)')
+    .option('--pitch <semitones>', 'Pitch shift in semitones -12..12 (Seed Audio and Seed TTS 3.0 only)')
     .option('--language <code>', 'Spoken language to enforce: ISO 639-1, e.g. es (ElevenLabs Flash/Turbo/v3/v4), or a locale like en-GB / es-MX (speech.seed_tts_3; omit to auto-detect)')
     .option('--seed <n>', 'Seed for best-effort reproducibility (ElevenLabs only)')
     .option('--previous-text <text>', 'Text spoken right BEFORE this chunk — stitching context (ElevenLabs only)')
@@ -364,7 +365,7 @@ export function registerGenerateCommands(program: Command): void {
           next_text: opts.nextText,
           apply_text_normalization: opts.normalize as 'auto' | 'on' | 'off' | undefined,
           with_timestamps: opts.timestamps || undefined,
-          audio_urls: opts.audioUrl && opts.audioUrl.length > 0 ? opts.audioUrl.slice(0, 3) : undefined,
+          audio_urls: speechReferenceAudioUrls(opts.model, opts.audioUrl),
           image_url: opts.imageUrl,
           sample_rate: opts.sampleRate ? Number(opts.sampleRate) : undefined,
           speed: opts.speed ? Number(opts.speed) : undefined,

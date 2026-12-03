@@ -165,6 +165,43 @@ test('Ideogram 4.5: --edit-precision reaches both bodies as edit_precision, iden
   await assert.rejects(buildImageRequest({ editPrecision: 'max' }, passthrough), /--edit-precision must be one of: regular, high/);
 });
 
+test('Ideogram 4.6: very_low, 4K and --background reach both bodies identically', async () => {
+  const flags = ['-m', 'image.ideogram_v4_6', '-q', 'very_low', '-r', '4K', '-a', '4:1', '--background', 'Transparent', '-n', '2'];
+  const gen = bodyOf(await runCli(['generate', 'image', 'a poster that says "NIGHT MARKET"', ...flags, '--no-wait']), '/images/generations');
+  const est = bodyOf(await runCli(['cost', 'image', 'a poster that says "NIGHT MARKET"', ...flags]), '/models/estimate-cost');
+  const { prompt, ...genRest } = gen;
+  assert.equal(prompt, 'a poster that says "NIGHT MARKET"');
+  // quality + resolution are price inputs: a quote is only spendable when they match.
+  assert.deepEqual(genRest, est, 'a quote stays spendable');
+  assert.equal(gen.model, 'image.ideogram_v4_6');
+  assert.equal(gen.quality, 'very_low');
+  // Sent as asked; the API adapts very_low (and a 4:1 ratio) at 4K to 2K and bills 2K.
+  assert.equal(gen.resolution, '4K');
+  assert.equal(gen.aspect_ratio, '4:1');
+  assert.equal(gen.background, 'transparent', 'normalised to lowercase');
+  assert.equal(gen.count, 2);
+  await assert.rejects(buildImageRequest({ quality: 'ultra_low' }, passthrough), /--quality must be one of: very_low, low, medium, high, auto/);
+});
+
+test('Ideogram 4.6: an edit carries the source, references, mask and --edit-precision on both bodies', async () => {
+  const flags = [
+    '-m', 'image.ideogram_v4_6', '-q', 'high',
+    '-i', 'https://cdn.example/poster.png', '-i', 'https://cdn.example/ref.png',
+    '--mask', 'https://cdn.example/mask.png', '--edit-precision', 'high'
+  ];
+  const gen = bodyOf(await runCli(['generate', 'image', 'make the headline say "SALE"', ...flags, '--no-wait']), '/images/generations');
+  const est = bodyOf(await runCli(['cost', 'image', 'make the headline say "SALE"', ...flags]), '/models/estimate-cost');
+  const { prompt, ...genRest } = gen;
+  assert.equal(prompt, 'make the headline say "SALE"');
+  assert.deepEqual(genRest, est, 'a quote stays spendable');
+  assert.deepEqual(gen.image_urls, ['https://cdn.example/poster.png', 'https://cdn.example/ref.png']);
+  assert.equal(gen.mask_url, 'https://cdn.example/mask.png');
+  assert.equal(gen.edit_precision, 'high');
+  // Unset stays unset: the API defaults (medium, 2K, regular, no background) apply.
+  const plain = bodyOf(await runCli(['generate', 'image', 'a logo', '-m', 'image.ideogram_v4_6', '--no-wait']), '/images/generations');
+  for (const key of ['quality', 'resolution', 'edit_precision', 'background']) assert.equal(key in plain, false, `${key} is not sent unless asked for`);
+});
+
 test('GPT Image 2.6: GIF / planning / markup flags reach both bodies identically', async () => {
   const flags = [
     '-m', 'image.gpt_image_26_flare', '-q', 'medium', '-i', 'https://cdn.example/src.png',
@@ -658,6 +695,28 @@ test('speech: text after the variadic --audio-url is recovered', async () => {
   const body = bodyOf(calls, '/audio/speech');
   assert.equal(body.text, 'Hello @Audio1');
   assert.deepEqual(body.audio_urls, ['https://cdn.example/v.mp3']);
+});
+
+test('speech: Seed Audio 1.5 takes six reference clips, repeated or listed, and needs no voice id', async () => {
+  const clips = Array.from({ length: 8 }, (_, i) => `https://cdn.example/voice-${i + 1}.wav`);
+  const calls = await runCli([
+    'generate', 'speech', '-m', 'speech.seed_audio_1_5',
+    '--audio-url', clips[0], clips[1], '--audio-url', clips[2], '--audio-url', ...clips.slice(3),
+    '--pitch', '-2', '--format', 'wav', '--sample-rate', '48000',
+    'The first speaker says: "Ready?" [0.0s:2.0s] a door slams', '--no-wait',
+  ]);
+  const body = bodyOf(calls, '/audio/speech');
+  assert.equal(body.model, 'speech.seed_audio_1_5');
+  assert.equal(body.text, 'The first speaker says: "Ready?" [0.0s:2.0s] a door slams');
+  assert.deepEqual(body.audio_urls, clips.slice(0, 6), 'the model takes six; the rest are left off');
+  assert.equal(body.voice_id, undefined);
+  assert.equal(body.pitch, -2);
+  assert.equal(body.output_format, 'wav');
+  assert.equal(body.sample_rate, 48000);
+
+  // Every other model keeps the three-clip trim it always had.
+  const older = await runCli(['generate', 'speech', '-m', 'speech.seed_audio_1_0', '--audio-url', ...clips, 'Hello @Audio1', '--no-wait']);
+  assert.deepEqual(bodyOf(older, '/audio/speech').audio_urls, clips.slice(0, 3));
 });
 
 test('speech: Seed TTS 3.0 takes --voice-instruction and a locale --language, and needs no voice id', async () => {
