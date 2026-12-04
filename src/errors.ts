@@ -5,13 +5,19 @@ export class CliError extends Error {
   readonly exitCode: number;
   /** The run an API error belongs to (problem+json `run_id`), when it names one. */
   readonly runId?: string;
+  /**
+   * The API's whole problem+json body, for errors from `publicApiRequest`.
+   * Extension members ride here, e.g. a Shopify 403's `approve_url`.
+   */
+  readonly payload?: Record<string, unknown>;
 
-  constructor(message: string, code = 'cli_error', exitCode = 1, runId?: string) {
+  constructor(message: string, code = 'cli_error', exitCode = 1, runId?: string, payload?: Record<string, unknown>) {
     super(message);
     this.name = 'CliError';
     this.code = code;
     this.exitCode = exitCode;
     if (runId) this.runId = runId;
+    if (payload) this.payload = payload;
   }
 }
 

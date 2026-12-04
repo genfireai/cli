@@ -73,7 +73,8 @@ export async function publicApiRequest<T>(
       String(parsed?.code || 'request_failed'),
       1,
       // A submit refused after its run was created names the run (422 + run_id).
-      typeof parsed?.run_id === 'string' ? parsed.run_id : undefined
+      typeof parsed?.run_id === 'string' ? parsed.run_id : undefined,
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
     );
   }
 

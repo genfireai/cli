@@ -5,6 +5,7 @@ import { registerBladeCommand } from './commands/blade.js';
 import { registerVideoLayersCommand } from './commands/videoLayers.js';
 import { registerDramaCommand } from './commands/drama.js';
 import { registerMusicVideoStudioCommand } from './commands/musicVideoStudio.js';
+import { registerShopifyCommand } from './commands/shopify.js';
 import { Command } from 'commander';
 import { formatError } from './errors.js';
 import { setGlobalFlags } from './output.js';
@@ -100,6 +101,7 @@ async function main(): Promise<void> {
   registerBooksCommand(program);
   registerDramaCommand(program); // hidden while dramaV1 is off
   registerMusicVideoStudioCommand(program); // hidden while musicVideoStudioV1 is admins-only
+  registerShopifyCommand(program); // hidden while shopifyV1 is admins-only
   registerColoringCommand(program);
   registerWebhooksCommand(program);
   registerDocumentsCommand(program);
