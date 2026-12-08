@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { CliError } from './errors.js';
@@ -247,8 +247,9 @@ export const IMAGE_EDIT_PRECISIONS = ['regular', 'high'] as const;
 // backend/src/lib/models/gptImage26.ts, which this package cannot import. The
 // CLI checks spelling only: the API clamps frame counts / durations and notes
 // what it adapted on the run (`notes`), so ranges are not refused here.
-// jpeg is image.seedream_v55's (backend/src/lib/models/seedream55.ts).
-export const IMAGE_OUTPUT_FORMATS = ['png', 'gif', 'svg', 'jpeg'] as const;
+// jpeg is image.seedream_v55's (backend/src/lib/models/seedream55.ts); webp is
+// image.nano_banana_3's, whose svg is a layered SVG (lib/models/nanoBanana3.ts).
+export const IMAGE_OUTPUT_FORMATS = ['png', 'gif', 'svg', 'jpeg', 'webp'] as const;
 export const IMAGE_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
 // Seedream 5.5 (image.seedream_v55) and Ideogram 4.6 (image.ideogram_v4_6,
 // which reads transparent | opaque and drops it on a Precise Edit); mirrored
@@ -272,6 +273,36 @@ const KLING_IMAGE4_MAX_ELEMENT_VIEWS = 3;
 /** Kling Image 4.0's public alias. Never the Kling 4.0 VIDEO ids. */
 export function isKlingImage4Alias(model?: string): boolean {
   return String(model ?? '').trim().toLowerCase() === KLING_IMAGE4_ALIAS;
+}
+
+// ─── Nano Banana 3 (image.nano_banana_3 and its utility ids) ─────────────────
+// Mirrored from backend/src/lib/models/nanoBanana3.ts, which this package
+// cannot import. The API stays the validator of record: it clamps layers to
+// 3-6 and num_layers likewise, snaps ratios and tiers, and notes what it
+// adapted. The CLI checks spelling and trims over-long lists with a note
+// (adapt, don't refuse) — identically on `cost` and `generate`.
+export const NANO_BANANA_3_PERCEPTION_TASKS = ['metric_depth', 'surface_normals', 'instance_segmentation'] as const;
+export const NANO_BANANA_3_PLACEMENTS = ['original', 'centered'] as const;
+export const NANO_BANANA_3_UPSCALE_ALIAS = 'image.nano_banana_3_upscale';
+export const NANO_BANANA_3_UPSCALE_RESOLUTIONS = ['2K', '4K', '8K'] as const;
+const NANO_BANANA_3_MAX_LAYERS = 6;
+const NANO_BANANA_3_MAX_OBJECTS = 10;
+/** The ids that work ON a picture: the prompt only steers them, so it may be left out. */
+const NANO_BANANA_3_PROMPT_OPTIONAL: ReadonlySet<string> = new Set([
+  'image.nano_banana_3_layers', 'image.nano_banana_3_segment', 'image.nano_banana_3_perception', NANO_BANANA_3_UPSCALE_ALIAS,
+]);
+
+/** True for Nano Banana 3's layers / segment / perception / upscale ids, where a prompt is optional. */
+export function nanoBanana3PromptOptional(model?: string): boolean {
+  return NANO_BANANA_3_PROMPT_OPTIONAL.has(String(model ?? '').trim().toLowerCase());
+}
+
+/** Non-empty entries of a repeatable text flag, the first `max` kept (with a note), or undefined. */
+function textList(values: string[] | undefined, max: number, flag: string): string[] | undefined {
+  const kept = (values ?? []).map((v) => String(v ?? '').trim()).filter(Boolean);
+  if (kept.length === 0) return undefined;
+  if (kept.length > max) trimNote(`using the first ${max} of ${kept.length} ${flag} values.`);
+  return kept.slice(0, max);
 }
 
 /** One image element: its front image plus up to 3 extra angles (more are trimmed with a note, never refused). */
@@ -366,6 +397,22 @@ export interface ImageFlags extends GroundingFlags {
   controlMode?: string;
   controlScale?: string;
   tilingMode?: string;
+  /** Nano Banana 3: the video an image is made from (video_url). */
+  video?: string;
+  /** Nano Banana 3 Layers: ordered layer descriptions (repeatable), else numLayers. */
+  layer?: string[];
+  /** --layers, the hidden plural spelling of --layer (merged after it). */
+  layers?: string[];
+  numLayers?: string;
+  /** Nano Banana 3 Cutout: things to cut out (repeatable), where to place them, or a marked copy. */
+  object?: string[];
+  /** --objects, the hidden plural spelling of --object (merged after it). */
+  objects?: string[];
+  placement?: string;
+  markedImage?: string;
+  /** Nano Banana 3 Perception: the map, and the category an instance map traces. */
+  task?: string;
+  target?: string;
 }
 
 export function addImageRequestOptions(cmd: Command): Command {
@@ -391,15 +438,15 @@ export function addImageRequestOptions(cmd: Command): Command {
     .option('--elements-file <path>', `${KLING_IMAGE4_ALIAS} elements as a JSON array of { frontal_image_url, reference_image_urls? } (the --element form, from a file; --element entries follow these)`)
     .option('--mask <urlOrPath>', 'Inpaint mask (white = repaint, black = keep), same size as the source. Needs -i. Models with capabilities.masked_inpaint only')
     .option('-q, --quality <level>', 'Quality tier: very_low, low, medium, high, auto (image.gpt_image_2 / image.gpt_image_25_*; image.gpt_image_26_* prices its own ladder, low 4x / medium 20x / high 22x, so quote it with `genfire cost image`) — image.grok_imagine_2 takes low or medium; image.ideogram_v4_5 and image.ideogram_vector take low, medium or high (default medium); image.ideogram_v4_6 takes very_low, low, medium or high (default medium; very_low is its alone — the cheapest drafts, rendered at 2K at most)')
-    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.ideogram_v4_6 = 1K, 2K or 4K, default 2K, 1K and 2K same price, 4K costs more (text-to-image only: edits and very_low run at 2K); image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price; image.kling_image_v4 = 2K, 4K or 8K, default 2K, priced per tier — quote it with `genfire cost image`)')
+    .option('-r, --resolution <res>', 'Output resolution: 1K, 2K, 4K (image.grok_imagine_pro / image.grok_imagine_2 = 1K or 2K; image.nano_banana_2 / image.nano_banana_2_1 / image.nano_banana_pro = 1K, 2K or 4K; image.ideogram_v4_5 = 1K or 2K, default 2K, same price; image.ideogram_v4_6 = 1K, 2K or 4K, default 2K, 1K and 2K same price, 4K costs more (text-to-image only: edits and very_low run at 2K); image.krea_3 = 1K or 2K, default 1K, 2K costs 4x; image.seedream_v55 = 1K, 1.5K, 2K or 3K, default 2K, 4K runs at 3K, priced per tier; image.minimax_h3_image / image.minimax_h3_image_highspeed = 1K, 2K or 4K, default 2K, 1K and 2K same price; image.kling_image_v4 = 2K, 4K or 8K, default 2K, priced per tier; image.nano_banana_3 = 1K, 2K, 4K or 8K, default 1K (2K on its layers / segment / perception; 2K, 4K or 8K on image.nano_banana_3_upscale), priced per tier — quote it with `genfire cost image`)')
     .option('--edit-precision <level>', `Edit precision: ${IMAGE_EDIT_PRECISIONS.join(', ')} (image.ideogram_v4_5 / image.ideogram_v4_6 edits with -i only). high = Precise Edit: keeps every pixel the prompt does not name, same price`)
-    .option('--output-format <format>', `Output: ${IMAGE_OUTPUT_FORMATS.join(', ')}. image.seedream_v55: png or jpeg, same price. image.gpt_image_26_sunburst / image.gpt_image_26_flare: png, gif or svg — gif = ONE animated GIF, billed ×ceil(frames ÷ 6); svg = ONE vector (with -i the edit renders, then is vectorized), plus a vectorizing fee. Both make one output whatever -n says`)
+    .option('--output-format <format>', `Output: ${IMAGE_OUTPUT_FORMATS.join(', ')}. image.seedream_v55: png or jpeg, same price. image.gpt_image_26_sunburst / image.gpt_image_26_flare: png, gif or svg — gif = ONE animated GIF, billed ×ceil(frames ÷ 6); svg = ONE vector (with -i the edit renders, then is vectorized), plus a vectorizing fee. Both make one output whatever -n says. image.nano_banana_3: png, jpeg or webp, or svg = ONE layered, editable SVG plus a PNG preview (flat price)`)
     .option('--reasoning-effort <level>', `How much GPT Image 2.6 plans before drawing: ${IMAGE_REASONING_EFFORTS.join(', ')} (default low — fastest; high is best for dense text and layouts). No extra cost`)
     .option('--complexity <level>', 'Alias of --reasoning-effort (OpenAI\'s name for it)')
     .option('--frame-count <n>', 'GIF frames, 2-16 (default 9; with --output-format gif). At most 12 are sent and billed — the run\'s notes say so')
     .option('--frame-duration-ms <ms>', 'Milliseconds per GIF frame, 20-2000 on a 10 ms grid (default 200; with --output-format gif)')
     .option('--markup <urlOrPath>', 'GPT Image 2.6 edits (with -i): a transparent PNG of circles / arrows / notes drawn over the FIRST image to show what to change (URL, local path or run id). Left out beside --mask')
-    .option('--background <mode>', `Background: ${IMAGE_BACKGROUNDS.join(', ')} (image.seedream_v55 and image.ideogram_v4_6 only — not on an Ideogram Precise Edit; default auto). transparent = a PNG with an alpha channel (logos, stickers, cut-outs). Same price`)
+    .option('--background <mode>', `Background: ${IMAGE_BACKGROUNDS.join(', ')} (image.seedream_v55, image.ideogram_v4_6 and image.nano_banana_3 only — not on an Ideogram Precise Edit; default auto). transparent = a PNG with an alpha channel (logos, stickers, cut-outs). Same price`)
     .option('--moodboard <moodboardId>', 'Style the image after one of your moodboards (see: genfire moodboards list)')
     .option('--moodboard-strength <level>', `How hard the moodboard steers: ${MOODBOARD_STRENGTHS.join(', ')}`)
     .option('--image-style <id[:scale]>', 'Trained image style (LoRA) from `genfire image-styles list`, optional :scale. Repeat for up to 3. Required by image.flux_lora; also read by the Z-Image Turbo models', collect, [] as string[])
@@ -407,7 +454,21 @@ export function addImageRequestOptions(cmd: Command): Command {
     .option('--negative-prompt <text>', 'What to keep out of the image (image.z_image_base only)')
     .option('--control-mode <mode>', `ControlNet guide: ${Z_IMAGE_CONTROL_MODES.join(', ')} (image.z_image_controlnet only)`)
     .option('--control-scale <0-1>', 'ControlNet strength (image.z_image_controlnet only)')
-    .option('--tiling-mode <mode>', `Seamless tiling axis: ${Z_IMAGE_TILING_MODES.join(', ')} (image.z_image_tiling only)`);
+    .option('--tiling-mode <mode>', `Seamless tiling axis: ${Z_IMAGE_TILING_MODES.join(', ')} (image.z_image_tiling only)`)
+    // Nano Banana 3 (image.nano_banana_3 and its utility ids). The utilities
+    // work ON the -i picture, so their prompt may be left out.
+    .option('--video <urlOrPath>', 'image.nano_banana_3: make the image from this video — a file up to 15 MB (URL, local path or run id) or a YouTube link; -i images add references')
+    .option('--layer <description>', `image.nano_banana_3_layers: one layer to split the -i picture into, in order, the first = the clean background. Repeat for 3-${NANO_BANANA_3_MAX_LAYERS} (more are left out); each layer is billed. Or --num-layers`, collect, [] as string[])
+    .option('--num-layers <n>', `image.nano_banana_3_layers without --layer: how many layers, 3-${NANO_BANANA_3_MAX_LAYERS} (default 4; the API clamps)`)
+    .option('--object <description>', `image.nano_banana_3_segment: a thing to cut out of the -i picture, one transparent PNG each, each billed. Repeat for up to ${NANO_BANANA_3_MAX_OBJECTS} (more are left out)`, collect, [] as string[])
+    .option('--placement <mode>', `image.nano_banana_3_segment: ${NANO_BANANA_3_PLACEMENTS.join(', ')} (default original — each cutout in place on the full canvas; centered centers it)`)
+    .option('--marked-image <urlOrPath>', 'image.nano_banana_3_segment: the -i picture with a red box or arrow on what to cut out (instead of --object)')
+    .option('--task <map>', `image.nano_banana_3_perception: ${NANO_BANANA_3_PERCEPTION_TASKS.join(', ')} (default metric_depth)`)
+    .option('--target <category>', 'image.nano_banana_3_perception with --task instance_segmentation: the category to map, e.g. "people"')
+    // The plural spellings people reach for (the API field names) work too,
+    // feeding the same lists — hidden so the help shows one name per field.
+    .addOption(new Option('--layers <description>').argParser(collect).default([] as string[]).hideHelp())
+    .addOption(new Option('--objects <description>').argParser(collect).default([] as string[]).hideHelp());
   return addGroundingOptions(cmd);
 }
 
@@ -449,6 +510,10 @@ export function validateImageFlags(opts: ImageFlags): void {
   num(opts.strength, '--strength', { min: 0, max: 1 });
   num(opts.controlScale, '--control-scale', { min: 0, max: 1 });
   parseLoraSpecs(opts.imageStyle, '--image-style', 3);
+  // Nano Banana 3: spelling only — ranges and list lengths are clamped / trimmed.
+  oneOf(opts.placement, NANO_BANANA_3_PLACEMENTS, '--placement');
+  oneOf(opts.task, NANO_BANANA_3_PERCEPTION_TASKS, '--task');
+  num(opts.numLayers, '--num-layers', { int: true });
 }
 
 /**
@@ -496,7 +561,60 @@ export async function buildImageRequest(opts: ImageFlags, resolveMedia: MediaRes
     control_mode: opts.controlMode?.trim().toLowerCase(),
     control_scale: num(opts.controlScale, '--control-scale'),
     tiling_mode: opts.tilingMode?.trim().toLowerCase(),
+    // Nano Banana 3. A video, the layer / object lists and num_layers are
+    // price inputs (mode and billed outputs), built here so `genfire cost
+    // image` quotes the same body `generate image` sends.
+    video_url: opts.video ? await resolveMedia(opts.video) : undefined,
+    layers: textList([...(opts.layer ?? []), ...(opts.layers ?? [])], NANO_BANANA_3_MAX_LAYERS, '--layer'),
+    num_layers: num(opts.numLayers, '--num-layers', { int: true }),
+    objects: textList([...(opts.object ?? []), ...(opts.objects ?? [])], NANO_BANANA_3_MAX_OBJECTS, '--object'),
+    placement: opts.placement?.trim().toLowerCase(),
+    marked_image_url: opts.markedImage ? await resolveMedia(opts.markedImage) : undefined,
+    task: opts.task?.trim().toLowerCase(),
+    target: opts.target?.trim() || undefined,
     ...(await buildGrounding(opts, resolveMedia))
+  });
+}
+
+/** Nano Banana 3 upscale flags on `generate upscale-image` (Topaz takes --scale). */
+export interface UpscaleImageFlags {
+  image: string;
+  scale?: string;
+  model?: string;
+  resolution?: string;
+}
+
+/**
+ * The `/v1/images/upscale` body (minus the run-scoping fields). Topaz stays the
+ * default and keeps its body exactly (`scale_factor`, 2 unless given). A
+ * --resolution with no -m can only mean Nano Banana 3 — Topaz takes a factor,
+ * never a target tier — so that model is named (with a note) instead of the
+ * tier being dropped or the call refused.
+ */
+export async function buildUpscaleImageRequest(opts: UpscaleImageFlags, resolveMedia: MediaResolver): Promise<Record<string, unknown>> {
+  const resolution = opts.resolution === undefined ? undefined : opts.resolution.trim().toUpperCase();
+  if (resolution !== undefined && !(NANO_BANANA_3_UPSCALE_RESOLUTIONS as readonly string[]).includes(resolution)) {
+    throw new CliError(`--resolution must be one of: ${NANO_BANANA_3_UPSCALE_RESOLUTIONS.join(', ')} (got "${opts.resolution}").`, 'invalid_resolution');
+  }
+  let model = opts.model?.trim() || undefined;
+  if (!model && resolution) {
+    model = NANO_BANANA_3_UPSCALE_ALIAS;
+    trimNote(`--resolution ${resolution} is a Nano Banana 3 upscale (${NANO_BANANA_3_UPSCALE_ALIAS}); Topaz takes --scale.`);
+  }
+  const nanoBanana3 = model?.toLowerCase() === NANO_BANANA_3_UPSCALE_ALIAS;
+  let scale: number | undefined;
+  if (opts.scale !== undefined || !nanoBanana3) {
+    scale = Number(opts.scale ?? '2');
+    if (scale !== 2 && scale !== 4) {
+      throw new CliError(`Invalid --scale: ${opts.scale}. Use 2 or 4.`, 'invalid_scale_factor');
+    }
+  }
+  return compact({
+    source_image_url: await resolveMedia(opts.image),
+    model,
+    // Topaz's factor; a Nano Banana 3 run sends one only when --scale was typed.
+    scale_factor: scale,
+    resolution
   });
 }
 

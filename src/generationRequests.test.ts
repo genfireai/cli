@@ -73,7 +73,7 @@ async function runCli(argv: string[]): Promise<Captured[]> {
       payload = { object: 'cost_estimate', model: 'm', capability: 'c', credits: 1, unit: 'total', breakdown: {} };
     } else if (path === '/account/credits') {
       payload = { account_id: 'a', balance: 10, currency: 'credits' };
-    } else if (path.startsWith('/runs/') || path.endsWith('/generations') || path.endsWith('/final') || path === '/images/vectorize') {
+    } else if (path.startsWith('/runs/') || path.endsWith('/generations') || path.endsWith('/final') || path === '/images/vectorize' || path === '/images/upscale') {
       payload = run;
     } else if (path.endsWith('/final/estimate')) {
       payload = { object: 'cost_estimate', model: 'video.seedance_2_5', capability: 'video_generation', credits: 470, unit: 'total', breakdown: {}, expires_at: '2026-10-12T12:00:00.000Z' };
@@ -233,7 +233,8 @@ test('GPT Image 2.6: GIF / planning / markup flags reach both bodies identically
   const local = await buildImageRequest({ image: ['src.png'], markup: 'marks.png' }, passthrough);
   assert.equal(local.markup_image_url, 'https://cdn.example/marks.png');
 
-  await assert.rejects(buildImageRequest({ outputFormat: 'webp' }, passthrough), /--output-format must be one of: png, gif, svg/);
+  // webp is Nano Banana 3's now; an unknown format is still caught before any upload.
+  await assert.rejects(buildImageRequest({ outputFormat: 'tiff' }, passthrough), /--output-format must be one of: png, gif, svg/);
   await assert.rejects(buildImageRequest({ reasoningEffort: 'max' }, passthrough), /--reasoning-effort must be one of: low, medium, high/);
   await assert.rejects(buildImageRequest({ frameCount: '9.5' }, passthrough), /--frame-count must be an integer/);
 });
@@ -586,6 +587,102 @@ test('Kling Image 4.0: count reaches 10 only on image.kling_image_v4, and extra 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ─── Nano Banana 3 (image.nano_banana_3 and its utility ids) ─────────────────
+
+test('Nano Banana 3: layers / cutout / perception / video / svg flags reach both bodies identically', async () => {
+  const cases: Array<{ prompt: string; flags: string[]; expect: Record<string, unknown> }> = [
+    {
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_layers', '-i', 'https://cdn.example/room.png', '--layer', 'empty room', '--layer', 'sofa', '--layer', 'lamp', '-r', '4K'],
+      expect: { image_url: 'https://cdn.example/room.png', layers: ['empty room', 'sofa', 'lamp'], resolution: '4K' },
+    },
+    {
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_layers', '-i', 'https://cdn.example/room.png', '--num-layers', '9'],
+      // Sent as given: the API clamps num_layers to 3-6.
+      expect: { num_layers: 9 },
+    },
+    {
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_segment', '-i', 'https://cdn.example/room.png', '--object', 'sofa', '--object', 'lamp', '--placement', 'Centered', '--marked-image', 'https://cdn.example/marked.png'],
+      expect: { objects: ['sofa', 'lamp'], placement: 'centered', marked_image_url: 'https://cdn.example/marked.png' },
+    },
+    {
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_perception', '-i', 'https://cdn.example/room.png', '--task', 'instance_segmentation', '--target', 'chairs'],
+      expect: { task: 'instance_segmentation', target: 'chairs' },
+    },
+    {
+      prompt: 'the best frame as a poster',
+      flags: ['-m', 'image.nano_banana_3', '--video', 'https://www.youtube.com/watch?v=abc123', '-i', 'https://cdn.example/logo.png', '-a', '8:1'],
+      expect: { video_url: 'https://www.youtube.com/watch?v=abc123', image_url: 'https://cdn.example/logo.png', aspect_ratio: '8:1' },
+    },
+    {
+      prompt: 'a fox sticker',
+      flags: ['-m', 'image.nano_banana_3', '--output-format', 'webp', '--background', 'transparent', '-r', '8K', '-n', '4'],
+      expect: { output_format: 'webp', background: 'transparent', resolution: '8K', count: 4 },
+    },
+    { prompt: 'a flat fox logo', flags: ['-m', 'image.nano_banana_3', '--output-format', 'svg'], expect: { output_format: 'svg' } },
+    {
+      // The API field names work as flags too (hidden plural spellings).
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_segment', '-i', 'https://cdn.example/room.png', '--object', 'sofa', '--objects', 'lamp'],
+      expect: { objects: ['sofa', 'lamp'] },
+    },
+    {
+      prompt: '',
+      flags: ['-m', 'image.nano_banana_3_layers', '-i', 'https://cdn.example/room.png', '--layers', 'empty room', '--layers', 'sofa', '--layers', 'lamp'],
+      expect: { layers: ['empty room', 'sofa', 'lamp'] },
+    },
+  ];
+  for (const { prompt, flags, expect } of cases) {
+    const gen = bodyOf(await runCli(['generate', 'image', prompt, ...flags, '--no-wait']), '/images/generations');
+    const est = bodyOf(await runCli(['cost', 'image', prompt, ...flags]), '/models/estimate-cost');
+    const { prompt: sent, mentions: _mentions, ...genRest } = gen;
+    assert.equal(sent, prompt);
+    assert.deepEqual(genRest, est, `${flags.join(' ')}: a quote stays spendable`);
+    for (const [key, value] of Object.entries(expect)) assert.deepEqual(gen[key], value, `${flags.join(' ')}: ${key}`);
+  }
+  // None of it rides along on a plain run.
+  const plain = await buildImageRequest({ model: 'image.nano_banana_3' }, passthrough);
+  for (const key of ['video_url', 'layers', 'num_layers', 'objects', 'placement', 'marked_image_url', 'task', 'target']) {
+    assert.equal(key in plain, false, `${key} absent without its flag`);
+  }
+});
+
+test('Nano Banana 3: over-long layer / object lists are trimmed with a note, not refused; bad spellings fail before any upload', async () => {
+  const objects = Array.from({ length: 12 }, (_, i) => `thing ${i + 1}`);
+  const cut = await buildImageRequest({ model: 'image.nano_banana_3_segment', image: ['a.png'], object: [...objects, '  '] }, passthrough);
+  assert.deepEqual(cut.objects, objects.slice(0, 10));
+  const layers = await buildImageRequest({ model: 'image.nano_banana_3_layers', image: ['a.png'], layer: ['bg', 'a', 'b', 'c', 'd', 'e', 'f'] }, passthrough);
+  assert.deepEqual(layers.layers, ['bg', 'a', 'b', 'c', 'd', 'e']);
+  await assert.rejects(buildImageRequest({ task: 'depthmap' }, passthrough), /--task must be one of/);
+  await assert.rejects(buildImageRequest({ placement: 'middle' }, passthrough), /--placement must be one of/);
+  await assert.rejects(buildImageRequest({ numLayers: '4.5' }, passthrough), /--num-layers must be an integer/);
+  await assert.rejects(buildImageRequest({ outputFormat: 'tiff' }, passthrough), /--output-format must be one of/);
+});
+
+test('generate image: the Nano Banana 3 utilities need no prompt; every other model still does', async () => {
+  const gen = bodyOf(await runCli(['generate', 'image', '-m', 'image.nano_banana_3_perception', '-i', 'https://cdn.example/room.png', '--no-wait']), '/images/generations');
+  assert.equal(gen.prompt, '');
+  assert.equal(gen.model, 'image.nano_banana_3_perception');
+  await assert.rejects(runCli(['generate', 'image', '-m', 'image.nano_banana_3', '--no-wait']), /Missing the prompt/);
+  await assert.rejects(runCli(['generate', 'image', '--no-wait']), /Missing the prompt/);
+});
+
+test('generate upscale-image: Topaz stays the default; -m / -r reach the API; -r alone means Nano Banana 3', async () => {
+  const topaz = bodyOf(await runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '--no-wait']), '/images/upscale');
+  assert.deepEqual(topaz, { source_image_url: 'https://cdn.example/a.png', scale_factor: 2 });
+  const four = bodyOf(await runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '-s', '4', '--no-wait']), '/images/upscale');
+  assert.deepEqual(four, { source_image_url: 'https://cdn.example/a.png', scale_factor: 4 });
+  const nb3 = bodyOf(await runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '-m', 'image.nano_banana_3_upscale', '-r', '8k', '--no-wait']), '/images/upscale');
+  assert.deepEqual(nb3, { source_image_url: 'https://cdn.example/a.png', model: 'image.nano_banana_3_upscale', resolution: '8K' });
+  const implied = bodyOf(await runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '-r', '4K', '--no-wait']), '/images/upscale');
+  assert.deepEqual(implied, { source_image_url: 'https://cdn.example/a.png', model: 'image.nano_banana_3_upscale', resolution: '4K' });
+  await assert.rejects(runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '-r', '1K', '--no-wait']), /--resolution must be one of: 2K, 4K, 8K/);
+  await assert.rejects(runCli(['generate', 'upscale-image', '--image', 'https://cdn.example/a.png', '-s', '3', '--no-wait']), /Invalid --scale/);
 });
 
 test('parsers', () => {

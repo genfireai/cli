@@ -117,7 +117,7 @@ genfire generate sfx     <prompt> [-d 5] [--loop] [-o sfx.mp3]
 genfire generate lipsync --video clip.mp4 --audio voice.mp3 [-o synced.mp4]
 genfire generate transcribe <urlOrPath> [--with-timestamps]
 genfire generate 3d      --image ref.png [--rigging] [--pbr] [-o model.glb]
-genfire generate upscale-image --image in.png [-s 4] [-o out.png]
+genfire generate upscale-image --image in.png [-s 4] [-o out.png]      # Topaz; -m image.nano_banana_3_upscale -r 8K for Nano Banana 3
 genfire generate upscale-video --video in.mp4 [-s 2] [-o out.mp4]
 genfire generate remove-bg     --image in.png [-o cutout.png]
 genfire generate vectorize     --image logo.png [--mode simple] [-o logo.svg]

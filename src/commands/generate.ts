@@ -21,11 +21,16 @@ import {
   addImageRequestOptions,
   addVideoRequestOptions,
   buildImageRequest,
+  buildUpscaleImageRequest,
   buildVectorizeRequest,
   buildVideoRequest,
+  nanoBanana3PromptOptional,
+  NANO_BANANA_3_UPSCALE_ALIAS,
+  NANO_BANANA_3_UPSCALE_RESOLUTIONS,
   validateImageFlags,
   validateVideoFlags,
   type ImageFlags,
+  type UpscaleImageFlags,
   type VideoFlags,
   buildSpeechExtras,
   draftFinalBody,
@@ -216,13 +221,24 @@ export function registerGenerateCommands(program: Command): void {
   // ---- image ----
   // Flags and body come from generationRequests.ts, shared with `genfire cost
   // image` so a quote minted there is spendable here (see that module).
+  // `[prompt]`: Nano Banana 3's layers / segment / perception / upscale ids
+  // work on the -i picture and take the prompt as optional steering; every
+  // other model still needs one (checked below).
   addImageRequestOptions(commonOptions(
     generate
-      .command('image <prompt>')
-      .description('Generate one or more images from a prompt. Use @<handle> for a trained influencer or a saved element (genfire elements list). GPT Image 2.6 (-m image.gpt_image_26_flare = fast, image.gpt_image_26_sunburst = precision) adds --output-format gif | svg, --reasoning-effort and --markup.')
+      .command('image [prompt]')
+      .usage('<prompt> [options]')
+      .description('Generate one or more images from a prompt. Use @<handle> for a trained influencer or a saved element (genfire elements list). GPT Image 2.6 (-m image.gpt_image_26_flare = fast, image.gpt_image_26_sunburst = precision) adds --output-format gif | svg, --reasoning-effort and --markup. Nano Banana 3 (-m image.nano_banana_3) adds 8K, --output-format svg (a layered SVG) and --video; its utilities split (-m image.nano_banana_3_layers --layer …), cut out (image.nano_banana_3_segment --object …), map (image.nano_banana_3_perception --task …) or upscale (image.nano_banana_3_upscale) the -i picture, prompt optional.')
   , { fileable: true }))
     .option('--influencer <id>', 'Explicit influencer id (alternative to @handle in the prompt)')
-    .action(async (prompt: string, opts: CommonGenerateOptions & ImageFlags & { influencer?: string }) => {
+    .action(async (promptArg: string | undefined, opts: CommonGenerateOptions & ImageFlags & { influencer?: string }) => {
+      const prompt = promptArg ?? (nanoBanana3PromptOptional(opts.model) ? '' : undefined);
+      if (prompt === undefined) {
+        throw new CliError(
+          'Missing the prompt, e.g. genfire generate image "a fox in the snow" (pass "" for none).',
+          'missing_prompt'
+        );
+      }
       // Shape checks before anything is uploaded or resolved.
       validateImageFlags(opts);
       const client = await createClient();
@@ -753,19 +769,20 @@ export function registerGenerateCommands(program: Command): void {
   commonOptions(
     generate
       .command('upscale-image')
-      .description('Upscale an image 2× or 4× (Topaz)')
+      .description('Upscale an image 2× or 4× (Topaz, the default), or to 2K, 4K or 8K with Nano Banana 3 (-m image.nano_banana_3_upscale -r 4K; priced per tier — see the price with `genfire cost image "" -m image.nano_banana_3_upscale -i <image> -r 4K`)')
   )
     .requiredOption('--image <urlOrPath>', 'Source image URL or local path (auto-uploaded)')
-    .option('-s, --scale <factor>', 'Scale factor: 2 or 4', '2')
-    .action(async (opts: CommonGenerateOptions & { image: string; scale: string }) => {
-      const scale = Number(opts.scale);
-      if (scale !== 2 && scale !== 4) {
-        throw new CliError(`Invalid --scale: ${opts.scale}. Use 2 or 4.`, 'invalid_scale_factor');
-      }
+    // No commander default: Topaz gets 2 in the builder, Nano Banana 3 none.
+    .option('-s, --scale <factor>', 'Topaz scale factor: 2 or 4 (default 2)')
+    .option('-m, --model <model>', `Omit for Topaz; ${NANO_BANANA_3_UPSCALE_ALIAS} = Nano Banana 3 to a target --resolution`)
+    .option('-r, --resolution <tier>', `${NANO_BANANA_3_UPSCALE_ALIAS}: ${NANO_BANANA_3_UPSCALE_RESOLUTIONS.join(', ')} (default 2K; 8K wants a source of 2K or more). Given without -m, Nano Banana 3 runs`)
+    .action(async (opts: CommonGenerateOptions & UpscaleImageFlags) => {
+      // Flag checks (scale, tier) before anything uploads: the builder
+      // validates first, and resolves the image last.
       const client = await createClient();
-      const sourceImageUrl = (await resolveMediaInput(client, opts.image)).url;
+      const body = await buildUpscaleImageRequest(opts, async (input) => (await resolveMediaInput(client, input)).url);
       const run = await client.upscaleImage(
-        { source_image_url: sourceImageUrl, scale_factor: scale, ...scopeFields(opts) } as any,
+        { ...body, ...scopeFields(opts) } as any,
         { idempotencyKey: randomUUID() }
       );
       await maybeFinish(client, run.id, 'upscaled', opts);
