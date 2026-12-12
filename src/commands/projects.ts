@@ -5,7 +5,7 @@ import { bold, cyan, dim, green, printResult, printTable } from '../output.js';
 
 /**
  * Projects — `/v1/projects`. The API's filing folders: they hold videos,
- * images, audio and elements, nest one level (project → folders) and can be
+ * images, audio and elements, nest to any depth (project → folders → folders) and can be
  * shared with a workspace. For NEW work, prefer `--project <id>` on the
  * generate command, which files the result automatically on completion; these
  * commands organise what already exists.
@@ -165,7 +165,7 @@ export function registerProjectsCommand(program: Command): void {
     .command('create <name>')
     .description('Create a project (or a folder inside one with --parent)')
     .option('-d, --description <text>', 'Short description')
-    .option('--parent <projectId>', 'Create this as a folder inside an existing project (one level deep)')
+    .option('--parent <projectId>', 'Create this as a folder inside an existing project or folder')
     .action(async (name: string, opts: { description?: string; parent?: string }) => {
       if (!name.trim()) throw new CliError('Project name is required.', 'invalid_project_name');
       const project = await publicApiRequest<ProjectRecord>('POST', '/projects', {

@@ -99,6 +99,34 @@ test('media analyze routes a YouTube link to youtube_url and sends depth', async
   assert.ok((calls[0].init.headers as Record<string, string>)['Idempotency-Key']);
 });
 
+test('media analyze sends --audio as audio_url, with --question and --mode glance (summary by default)', async () => {
+  const calls = await runCli([
+    'media', 'analyze', '--audio', 'https://cdn.example.test/pod.mp3',
+    '--question', '  What does the host say about price?  ', '--mode', 'glance', '--no-wait',
+  ]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.example.test/v1/videos/analyses');
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+    audio_url: 'https://cdn.example.test/pod.mp3',
+    depth: 'summary',
+    mode: 'glance',
+    question: 'What does the host say about price?',
+  });
+});
+
+test('media analyze keeps an explicit --depth on a glance and omits mode on deep', async () => {
+  const glance = await runCli(['media', 'analyze', 'https://youtu.be/xyz', '--mode', 'GLANCE', '--depth', 'shot-list', '--no-wait']);
+  assert.deepEqual(JSON.parse(String(glance[0].init.body)), { youtube_url: 'https://youtu.be/xyz', depth: 'shot-list', mode: 'glance' });
+  const deep = await runCli(['media', 'analyze', 'https://cdn.example.test/a.mp4', '--question', 'Is the logo shown?', '--no-wait']);
+  assert.deepEqual(JSON.parse(String(deep[0].init.body)), { video_url: 'https://cdn.example.test/a.mp4', depth: 'scenes', question: 'Is the logo shown?' });
+});
+
+test('media analyze refuses two sources, no source, or an unknown --mode before any request', async () => {
+  await assert.rejects(runCli(['media', 'analyze', 'https://cdn.example.test/a.mp4', '--audio', 'https://cdn.example.test/b.mp3', '--no-wait']), /not both/);
+  await assert.rejects(runCli(['media', 'analyze', '--no-wait']), /not both/);
+  await assert.rejects(runCli(['media', 'analyze', 'https://cdn.example.test/a.mp4', '--mode', 'fast', '--no-wait']), /--mode must be one of/);
+});
+
 test('media convert-voice sends video_url for a video source', async () => {
   const calls = await runCli(
     ['media', 'convert-voice', '--video', 'https://cdn.example.test/take.mp4', '--voice-id', 'v_1', '--remove-noise', '--no-download'],

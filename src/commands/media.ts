@@ -46,6 +46,7 @@ function framesCommand(cmd: Command): Command {
 
 const YOUTUBE_HOST = /^https?:\/\/([a-z0-9-]+\.)?(youtube\.com|youtu\.be)\//i;
 const ANALYSIS_DEPTHS = ["summary", "scenes", "shot-list"];
+const ANALYSIS_MODES = ["deep", "glance"];
 
 function parseDurationMs(value: string, flag: string): number {
   const match = value.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m)?$/i);
@@ -166,20 +167,45 @@ export function registerMediaCommands(program: Command): void {
   // ---- analyze (billed, async) ----
   waitOptions(
     media
-      .command("analyze <video>")
-      .description("Watch a video and describe it — summary, scenes or a shot list (POST /v1/videos/analyses). URL, local path, run_ id or a YouTube link. Billed")
-      .option("--depth <depth>", `How detailed: ${ANALYSIS_DEPTHS.join(" | ")}`, "scenes")
+      .command("analyze [video]")
+      .description("Watch a video and hear its sound, or listen to audio (--audio): summary, scenes or a shot list, and an answer to --question (POST /v1/videos/analyses). URL, local path, run_ id or a YouTube link. Billed")
+      .option("--audio <urlOrPath>", "Listen to this recording instead of a video (URL, local path or run_ id; any length)")
+      .option("--question <text>", "Ask something specific; the answer is printed after the summary (free)")
+      .option("--mode <mode>", `${ANALYSIS_MODES.join(" | ")}: deep is the full read, glance a quick cheaper pass`, "deep")
+      .option("--depth <depth>", `How detailed: ${ANALYSIS_DEPTHS.join(" | ")} (default scenes; summary on --mode glance)`)
       .option("--youtube", "Treat the URL as a YouTube link (auto-detected for youtube.com / youtu.be)")
       .option("--team <teamId>", "Bill this run to a workspace credit pool instead of your own balance"),
-  ).action(async (video: string, opts: WaitFlags & { depth: string; youtube?: boolean; team?: string }) => {
-    if (!ANALYSIS_DEPTHS.includes(opts.depth)) {
+  ).action(async (video: string | undefined, opts: WaitFlags & {
+    audio?: string; question?: string; mode: string; depth?: string; youtube?: boolean; team?: string;
+  }) => {
+    if (Boolean(video) === Boolean(opts.audio)) {
+      throw new CliError("Pass a video, or --audio <url>, but not both.", "invalid_source");
+    }
+    const mode = opts.mode.trim().toLowerCase();
+    if (!ANALYSIS_MODES.includes(mode)) {
+      throw new CliError(`--mode must be one of: ${ANALYSIS_MODES.join(", ")}.`, "invalid_mode");
+    }
+    if (opts.depth !== undefined && !ANALYSIS_DEPTHS.includes(opts.depth)) {
       throw new CliError(`--depth must be one of: ${ANALYSIS_DEPTHS.join(", ")}.`, "invalid_depth");
     }
     const client = await createClient();
-    const isYoutube = opts.youtube || YOUTUBE_HOST.test(video);
-    const source = isYoutube ? { youtube_url: video } : { video_url: await resolveComposeMedia(client, video) };
+    let source: Record<string, string>;
+    if (opts.audio) {
+      source = { audio_url: await resolveComposeMedia(client, opts.audio) };
+    } else if (opts.youtube || YOUTUBE_HOST.test(video as string)) {
+      source = { youtube_url: video as string };
+    } else {
+      source = { video_url: await resolveComposeMedia(client, video as string) };
+    }
+    const question = opts.question?.trim();
     const queued = await publicApiRequest<Run>("POST", "/videos/analyses", {
-      body: { ...source, depth: opts.depth, ...(opts.team ? { team_id: opts.team } : {}) },
+      body: {
+        ...source,
+        depth: opts.depth ?? (mode === "glance" ? "summary" : "scenes"),
+        ...(mode !== "deep" ? { mode } : {}),
+        ...(question ? { question } : {}),
+        ...(opts.team ? { team_id: opts.team } : {}),
+      },
       idempotencyKey: randomUUID(),
     });
     const run = await settle(client, queued, opts);
@@ -190,6 +216,9 @@ export function registerMediaCommands(program: Command): void {
       const text = output.summary ?? output.text ?? output.analysis;
       if (typeof text === "string") process.stdout.write(`${text}\n`);
       else process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+      if (typeof output.answer === "string" && output.answer) {
+        process.stdout.write(`\n${bold("Answer:")} ${output.answer}\n`);
+      }
     });
   });
 
