@@ -30,9 +30,12 @@ function cursorConfigPath(): string {
 
 async function setupClaudeCode(apiKey: string): Promise<void> {
   try {
+    // --scope user: every project on this machine, not only the folder the
+    // command happened to run in (Claude Code's default scope is `local`).
     await execFileAsync('claude', [
       'mcp', 'add',
       '--transport', 'http',
+      '--scope', 'user',
       'genfire',
       MCP_SERVER_URL,
       '--header', `Authorization: Bearer ${apiKey}`
@@ -51,7 +54,45 @@ async function setupClaudeCode(apiKey: string): Promise<void> {
   }
 }
 
-async function setupConfigFile(path: string, apiKey: string): Promise<'created' | 'updated'> {
+/**
+ * The env var that carries the key for Claude Desktop's bridge. In env, not
+ * argv, so it is not visible in the process list.
+ */
+const DESKTOP_AUTH_ENV = 'GENFIRE_AUTH_HEADER';
+
+/**
+ * One client's `mcpServers.genfire` entry, in the shape that client reads
+ * (the same shapes installer/src/clients.js writes):
+ *  - Claude Desktop: claude_desktop_config.json launches stdio servers only, so
+ *    the entry runs the `mcp-remote` bridge, which speaks Streamable HTTP to us.
+ *  - Cursor: ~/.cursor/mcp.json takes a remote server as { url, headers }.
+ * Earlier builds wrote `{ transport: { type, url, headers } }`, which neither
+ * client reads; those keys are dropped when the entry is rewritten.
+ */
+export function buildMcpServerEntry(
+  client: 'claude-desktop' | 'cursor',
+  existing: unknown,
+  apiKey: string
+): Record<string, unknown> {
+  const base: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...(existing as Record<string, unknown>) }
+    : {};
+  for (const stale of ['transport', 'url', 'type', 'headers', 'serverUrl', 'httpUrl', 'command', 'args']) {
+    delete base[stale];
+  }
+  if (client === 'cursor') {
+    return { ...base, url: MCP_SERVER_URL, headers: { Authorization: `Bearer ${apiKey}` } };
+  }
+  const env = { ...((base.env as Record<string, string> | undefined) ?? {}), [DESKTOP_AUTH_ENV]: `Bearer ${apiKey}` };
+  return {
+    ...base,
+    command: 'npx',
+    args: ['-y', 'mcp-remote', MCP_SERVER_URL, '--transport', 'http-only', '--header', `Authorization:\${${DESKTOP_AUTH_ENV}}`],
+    env,
+  };
+}
+
+async function setupConfigFile(client: 'claude-desktop' | 'cursor', path: string, apiKey: string): Promise<'created' | 'updated'> {
   let existing: Record<string, unknown> = {};
   try {
     const raw = await readFile(path, 'utf8');
@@ -63,13 +104,7 @@ async function setupConfigFile(path: string, apiKey: string): Promise<'created' 
   const mcpServers = (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
   const alreadyPresent = 'genfire' in mcpServers;
 
-  mcpServers['genfire'] = {
-    transport: {
-      type: 'http',
-      url: MCP_SERVER_URL,
-      headers: { Authorization: `Bearer ${apiKey}` }
-    }
-  };
+  mcpServers['genfire'] = buildMcpServerEntry(client, mcpServers['genfire'], apiKey);
 
   existing.mcpServers = mcpServers;
 
@@ -118,7 +153,7 @@ export function registerMcpCommand(program: Command): void {
             process.stderr.write(
               `${green('Genfire MCP configured for Claude Code.')}\n` +
               `${dim('Server:')} ${cyan(MCP_SERVER_URL)}\n` +
-              `${dim('Run')} ${bold('/mcp')} ${dim('in Claude Code to confirm 22 tools are connected.')}\n`
+              `${dim('Run')} ${bold('/mcp')} ${dim('in Claude Code to confirm Genfire is connected.')}\n`
             );
           }
         );
@@ -126,7 +161,7 @@ export function registerMcpCommand(program: Command): void {
       }
 
       const configPath = client === 'cursor' ? cursorConfigPath() : claudeDesktopConfigPath();
-      const action = await setupConfigFile(configPath, apiKey);
+      const action = await setupConfigFile(client === 'cursor' ? 'cursor' : 'claude-desktop', configPath, apiKey);
 
       printResult(
         { ok: true, client, config_path: configPath, action, url: MCP_SERVER_URL },
@@ -135,7 +170,8 @@ export function registerMcpCommand(program: Command): void {
             `${green(`Genfire MCP ${action === 'created' ? 'added to' : 'updated in'} ${client === 'cursor' ? 'Cursor' : 'Claude Desktop'}`)}\n` +
             `${dim('Config:')} ${configPath}\n` +
             `${dim('Server:')} ${cyan(MCP_SERVER_URL)}\n` +
-            `${yellow('Restart')} ${client === 'cursor' ? 'Cursor' : 'Claude Desktop'} ${dim('then check MCP tools are available.')}\n`
+            `${yellow('Restart')} ${client === 'cursor' ? 'Cursor' : 'Claude Desktop'} ${dim('then check MCP tools are available.')}\n` +
+            (client === 'cursor' ? '' : `${dim('Claude Desktop starts the server through npx mcp-remote, so Node.js must be installed. Or skip this file: Settings → Connectors → Add custom connector →')} ${cyan(MCP_SERVER_URL)}\n`)
           );
         }
       );

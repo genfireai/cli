@@ -60,6 +60,18 @@ interface CommonGenerateOptions {
   quote?: string;
   /** --save-last-frame (video only): also download the still of the final frame. */
   saveLastFrame?: boolean;
+  /** --idempotency-key: reuse on a retry so the same request never bills twice. */
+  idempotencyKey?: string;
+}
+
+/**
+ * The Idempotency-Key for a generate call: the caller's own (--idempotency-key)
+ * so a retry after a timeout or a dropped connection gets the run already
+ * started instead of a second, billed one; otherwise a fresh key per call.
+ */
+function idempotencyKeyOf(opts: { idempotencyKey?: string }): string {
+  const key = typeof opts.idempotencyKey === 'string' ? opts.idempotencyKey.trim() : '';
+  return key || randomUUID();
 }
 
 /**
@@ -159,7 +171,8 @@ function commonOptions(cmd: Command, opts: { fileable?: boolean } = {}): Command
     .option('--wait-timeout <duration>', 'Maximum time to wait, e.g. 15m, 600s', '15m')
     .option('--wait-interval <duration>', 'Polling interval while waiting', '2s')
     .option('--team <teamId>', 'Bill this run to a workspace credit pool instead of your own balance')
-    .option('--quote <token>', 'A quote_token from `genfire cost <kind>` (same flags) — charges the price you were quoted');
+    .option('--quote <token>', 'A quote_token from `genfire cost <kind>` (same flags) — charges the price you were quoted')
+    .option('--idempotency-key <key>', 'Reuse on a retry: the same key with the same flags returns the run already started instead of billing again');
   return opts.fileable
     ? withCommon.option('--project <projectId>', 'File the result into this project when it completes')
     : withCommon;
@@ -258,7 +271,7 @@ export function registerGenerateCommands(program: Command): void {
       const body = await buildImageRequest(opts, async (input) => (await resolveMediaInput(client, input)).url);
       const run = await client.createImageGeneration(
         { prompt, ...body, mentions, ...scopeFields(opts) } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'image', opts);
     });
@@ -291,7 +304,7 @@ export function registerGenerateCommands(program: Command): void {
       });
       const run = await client.createVideoGeneration(
         { prompt, ...body, ...scopeFields(opts) } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       if (opts.draft) {
         process.stderr.write(`${dim('Draft (480p). For the 1080p (or --resolution 4k) final of this shot:')} genfire generate draft-final ${run.id}\n`);
@@ -319,7 +332,7 @@ export function registerGenerateCommands(program: Command): void {
       // Brand-new endpoint: not on the pinned SDK yet (see publicApiRequest).
       const run = await publicApiRequest<{ id: string }>('POST', path, {
         body: draftFinalBody(opts),
-        idempotencyKey: randomUUID()
+        idempotencyKey: idempotencyKeyOf(opts)
       });
       await maybeFinish(client, run.id, 'video', opts);
     });
@@ -391,7 +404,7 @@ export function registerGenerateCommands(program: Command): void {
           voice_instruction: opts.voiceInstruction,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'speech', opts);
     });
@@ -574,7 +587,7 @@ export function registerGenerateCommands(program: Command): void {
           ...(melodyAudioUrl ? { melody_audio_url: melodyAudioUrl } : {}),
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'music', opts);
     });
@@ -608,7 +621,7 @@ export function registerGenerateCommands(program: Command): void {
           loop: opts.loop,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'sfx', opts);
     });
@@ -668,7 +681,7 @@ export function registerGenerateCommands(program: Command): void {
           duration: opts.duration ? Number(opts.duration) : undefined,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'lipsync', opts);
     });
@@ -760,7 +773,7 @@ export function registerGenerateCommands(program: Command): void {
           texture_prompt: opts.texturePrompt,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, '3d-model', opts);
     });
@@ -783,7 +796,7 @@ export function registerGenerateCommands(program: Command): void {
       const body = await buildUpscaleImageRequest(opts, async (input) => (await resolveMediaInput(client, input)).url);
       const run = await client.upscaleImage(
         { ...body, ...scopeFields(opts) } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'upscaled', opts);
     });
@@ -840,7 +853,7 @@ export function registerGenerateCommands(program: Command): void {
             : {}),
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'upscaled', opts);
     });
@@ -857,7 +870,7 @@ export function registerGenerateCommands(program: Command): void {
       const imageUrl = (await resolveMediaInput(client, opts.image)).url;
       const run = await client.removeBackground(
         { image_url: imageUrl, ...scopeFields(opts) } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'cutout', opts);
     });
@@ -878,7 +891,7 @@ export function registerGenerateCommands(program: Command): void {
       // Brand-new endpoint: not on the pinned SDK yet (see publicApiRequest).
       const run = await publicApiRequest<{ id: string }>('POST', '/images/vectorize', {
         body: { ...body, ...scopeFields(opts) },
-        idempotencyKey: randomUUID()
+        idempotencyKey: idempotencyKeyOf(opts)
       });
       await maybeFinish(client, run.id, 'vector', opts);
     });
@@ -936,7 +949,7 @@ export function registerGenerateCommands(program: Command): void {
           music,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'faceless-reel', opts);
     });
@@ -1040,7 +1053,7 @@ export function registerGenerateCommands(program: Command): void {
           reference_images: referenceImages,
           ...scopeFields(opts)
         } as any,
-        { idempotencyKey: randomUUID() }
+        { idempotencyKey: idempotencyKeyOf(opts) }
       );
       await maybeFinish(client, run.id, 'explainer', opts);
     });

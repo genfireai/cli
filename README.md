@@ -128,6 +128,8 @@ genfire generate upload  <path>   # raw upload, prints the asset URL
 
 By default every generate command waits for the run and downloads the result. Pass `--no-wait` to submit and exit, or `--no-download` to print URLs without saving files.
 
+**Retrying safely.** Pass `--idempotency-key <key>` and reuse it when you retry a command that timed out or lost its connection: the same key with the same flags returns the run already started instead of billing a second one. With `--json`, a run that ends `failed` still prints its JSON and exits 1.
+
 **Chaining shots.** A completed video carries `last_frame_url` (when available): a still of its final frame at the video's resolution. `generate video` prints it (`Last frame: …`) and downloads only the video; add `--save-last-frame` to save the still beside it (`shot.mp4` → `shot.last-frame.jpg`). Pass it as `--image` on the next `generate video` to continue from exactly where the clip ends. `genfire runs get <id>` shows it too.
 
 Every media flag (`--image`, `--video`, `--audio`, `--ref-*`) accepts an `https://` URL, a local file path, or the id of a completed run (its output is used). Local files are uploaded automatically before the generation runs — typed by their extension, up to 5 GB, with an `Uploading <file> (<size>)…` line on stderr. A path whose extension is hidden (`IMG_1234` for `IMG_1234.MOV`) is named back to you rather than guessed at.

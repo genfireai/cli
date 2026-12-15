@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { publicApiRequest } from './client.js';
 import { CliError } from './errors.js';
-import { dim, green, yellow, printResult } from './output.js';
+import { dim, getGlobalFlags, green, yellow, printResult } from './output.js';
 import { findExtensionSibling, uploadLocalFile, type UploadLocalFileOptions } from './upload.js';
 
 const POLL_INTERVAL_MS = 2000;
@@ -478,6 +478,10 @@ export function lastFrameTargetPath(
 }
 
 export function reportRunCompletion(run: Run, downloadedPaths: string[], opts: { lastFrameSaved?: boolean } = {}): void {
+  // With --json the failed run prints as JSON on stdout instead of throwing
+  // below, so the exit code is the only failure signal an agent or script
+  // gets: a failed run must never exit 0.
+  if (getGlobalFlags().json && run.status === 'failed') process.exitCode = 1;
   printResult({ run, downloaded_to: downloadedPaths }, () => {
     if (run.status === 'completed') {
       process.stderr.write(`${green('Run completed.')} ${dim(`(${run.id})`)}\n`);
