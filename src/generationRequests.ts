@@ -747,10 +747,10 @@ export function addVideoRequestOptions(cmd: Command): Command {
   cmd
     .option('-m, --model <model>', 'Public model alias, e.g. video.kling_v4 (default: the API default video model)')
     .option('-a, --aspect-ratio <ratio>', 'Aspect ratio (16:9, 9:16, 1:1, …; see limits in `genfire models get`; default 16:9). Genjudo runs (video.seedance_2_5 / video.seedance_2_5_flash with a --ref-video, any --task) default to auto: the clip\'s own frame — the API applies the same default to a one-clip run')
-    .option('-d, --duration <seconds>', 'Duration in seconds (model-dependent; default 5 — on video.seedance_2_5 / _flash too, which never pick their own length; up to 45 on video.happy_wan*). video.seedance_2_5 / _flash with exactly one --ref-video, --task reference (or no --task) and -a left off (or auto) defaults to the clip\'s own measured length instead (the API also follows the clip when -a is the clip\'s own ratio) — rounded up to a whole second, 4-30, whether or not the clip\'s sound is kept — the same default the API applies')
+    .option('-d, --duration <seconds>', 'Duration in seconds (model-dependent; default 5 — on video.seedance_2_5 / _flash too, which never pick their own length; up to 45 on video.happy_wan* and video.kling_v4_5). video.seedance_2_5 / _flash with exactly one --ref-video, --task reference (or no --task) and -a left off (or auto) defaults to the clip\'s own measured length instead (the API also follows the clip when -a is the clip\'s own ratio) — rounded up to a whole second, 4-30, whether or not the clip\'s sound is kept — the same default the API applies')
     .option('-r, --resolution <resolution>', `Output resolution, model-dependent (e.g. 480p, 720p, 1080p, 4k; 480p or 720p on video.seedance_2_5_flash, where higher runs at 720p; 480p, 720p (the default) or 1080p on ${HAPPY_WAN_ALIAS}*, where 2k / 4k run at 1080p; ${H3_MAX_RECAST_RESOLUTIONS.join(' or ')} on ${H3_MAX_RECAST_ALIAS}). Higher resolutions cost more credits.`)
     .option('-i, --image <urlOrPath>', 'Start frame (image-to-video): URL, local path (auto-uploaded) or a completed run id — e.g. a video run\'s last_frame_url to continue that shot. On video.seedance_2_5 / _flash with any --ref-image / --ref-video / --ref-audio it is not animated: the API adds it to the reference images after your --ref-image list, as the next @ImageN')
-    .option('--end-image <urlOrPath>', 'Last frame the clip lands on, paired with --image (or --start-image on Kling O3 / Kling 4.0); on video.kling_v4 it also rides beside --ref-image / --ref-video / --elements-file, start optional (each frame counts toward its 10 images). Supported where capabilities.end_frame is true (Seedance, Kling V3/O3/2.6/4.0, Hailuo 03/02 Standard, Flux 3 Max). On video.happy_wan it works alone too (image-to-video) or beside references')
+    .option('--end-image <urlOrPath>', 'Last frame the clip lands on, paired with --image (or --start-image on Kling O3 / Kling 4.0); on video.kling_v4 it also rides beside --ref-image / --ref-video / --elements-file, start optional (each frame counts toward its 10 images). Supported where capabilities.end_frame is true (Seedance, Kling V3/O3/2.6/4.0/4.5, Hailuo 03/02 Standard, Flux 3 Max). On video.happy_wan it works alone too (image-to-video) or beside references; on video.kling_v4_5 it works alone too')
     .option('--start-image <urlOrPath>', 'Kling O3 / Kling 4.0 structured start frame (start_image_url) — use with --elements-file / --multi-prompt; other models take --image')
     .option('--first-frame <urlOrPath>', 'First frame of a first/last-frame clip (needs --last-frame; models with capabilities.first_last_frame)')
     .option('--last-frame <urlOrPath>', 'Last frame of a first/last-frame clip (needs --first-frame)')
@@ -816,6 +816,20 @@ export function happyWanRow(model?: string): 'generate' | 'edit' | 'extend' | nu
   const m = /^video\.happy_wan(?:_prime)?(?:_(edit|extend))?$/.exec(String(model ?? '').trim().toLowerCase());
   if (!m) return null;
   return m[1] === 'edit' ? 'edit' : m[1] === 'extend' ? 'extend' : 'generate';
+}
+
+// ─── Kling 4.5 Preview (video.kling_v4_5) ───────────────────────────────────
+// Text, or a first / last frame (--image, --end-image): 3-45 s whole seconds
+// (the API clamps), 1080p, sound always generated — no audio toggle, so
+// --no-audio is not sent. No references, elements or multi-shot (the API
+// leaves them out). Exact match: never a Kling 4.0 alias, never a `kling`
+// substring (isKling4Alias does not take it either).
+export const KLING45_ALIAS = 'video.kling_v4_5';
+const KLING45_MAX_SECONDS = 45;
+
+/** Kling 4.5 Preview's public alias, and nothing else. */
+export function isKling45Alias(model?: string): boolean {
+  return String(model ?? '').trim().toLowerCase() === KLING45_ALIAS;
 }
 
 // ─── Kling 4.0 (video.kling_v4 / video.kling_v4_flash) ──────────────────────
@@ -949,7 +963,8 @@ export function validateVideoFlags(opts: VideoFlags): void {
   // Happy Wan takes a last frame ALONE (image-to-video) and beside anything
   // else (it rides as the next reference image) — the API adapts it.
   const hwRow = happyWanRow(opts.model);
-  if (opts.endImage && !opts.image && !opts.startImage && !kling4EndBesideReferences && !hwRow) {
+  // Kling 4.5 Preview takes an end frame ALONE too (its image-to-video).
+  if (opts.endImage && !opts.image && !opts.startImage && !kling4EndBesideReferences && !hwRow && !isKling45Alias(opts.model)) {
     throw new CliError(
       '--end-image is the LAST frame of an image-to-video clip. Pair it with --image (or --start-image on Kling O3 / Kling 4.0), or on video.kling_v4 send it beside --ref-image / --ref-video / --elements-file.',
       'missing_start_frame'
@@ -1005,8 +1020,9 @@ export function validateVideoFlags(opts: VideoFlags): void {
   if (opts.cameraPath && opts.cameraTrajectory) {
     throw new CliError('Pass --camera-path OR --camera-trajectory, not both.', 'invalid_camera_trajectory');
   }
-  // Happy Wan runs up to 45 s (the API clamps it into 2-45); 30 elsewhere.
-  num(opts.duration, '--duration', { int: true, min: 1, max: hwRow ? HAPPY_WAN_MAX_SECONDS : 30 });
+  // Happy Wan runs up to 45 s (the API clamps it into 2-45), Kling 4.5 too
+  // (3-45); 30 elsewhere.
+  num(opts.duration, '--duration', { int: true, min: 1, max: hwRow ? HAPPY_WAN_MAX_SECONDS : isKling45Alias(opts.model) ? KLING45_MAX_SECONDS : 30 });
   const insertWindow = parseInsertWindow(opts);
   if (opts.colorMatch === false && !insertWindow) {
     throw new CliError('--no-color-match is an H3 Max Insert setting — pass it with --insert-start / --insert-resume.', 'unsupported_color_match');
@@ -1249,8 +1265,8 @@ export async function buildVideoRequest(
     // quote fingerprint keys generate_audio only when it is a boolean — so
     // sending `true` by default made every default quote unspendable. Kling
     // 4.0 has no audio toggle at all (the API ignores it), so --no-audio is
-    // not sent there.
-    generate_audio: isKling4Alias(opts.model) ? undefined : opts.audio === false ? false : genjudo.generate_audio,
+    // not sent there — nor on Kling 4.5, whose sound is always generated.
+    generate_audio: isKling4Alias(opts.model) || isKling45Alias(opts.model) ? undefined : opts.audio === false ? false : genjudo.generate_audio,
     // video.seedance_2_5 / _flash have no encode setting: --bitrate has no effect there,
     // so it is not sent (the same body for `cost video` and `generate video`).
     bitrate_mode: isGenjudoModel(opts.model) ? undefined : (opts.bitrate ?? opts.bitrateMode),
