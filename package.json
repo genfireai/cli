@@ -10,7 +10,7 @@
     "image-generation",
     "agents"
   ],
-  "homepage": "https://github.com/genfireai/cli#readme",
+  "homepage": "https://www.genfire.ai/cli",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/genfireai/cli.git"
