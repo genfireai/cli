@@ -731,6 +731,24 @@ test('draft-final --resolution 4k renders and prices the 4k final', async () => 
   assert.deepEqual(quoted, { resolution: '4k' });
 });
 
+test('--draft on Kling 4.5 rides generate AND cost (no client-side Seedance-only gate), -r 480p alone is no draft', async () => {
+  const flags = ['-m', 'video.kling_v4_5', '-d', '10', '--draft'];
+  const gen = bodyOf(await runCli(['generate', 'video', 'a lighthouse at dusk', ...flags, '--no-wait']), '/videos/generations');
+  const est = bodyOf(await runCli(['cost', 'video', 'a lighthouse at dusk', ...flags]), '/models/estimate-cost');
+  const { prompt: _prompt, ...genRest } = gen;
+  assert.deepEqual(genRest, est);
+  assert.equal(est.model, 'video.kling_v4_5');
+  assert.equal(est.draft, true);
+  // 480p without --draft is NOT a draft: the CLI never turns it on for you.
+  const plain = bodyOf(await runCli(['cost', 'video', 'x', '-m', 'video.kling_v4_5', '-r', '480p']), '/models/estimate-cost');
+  assert.equal('draft' in plain, false);
+  // A Kling 4.5 draft's final goes to the same /final route, by id.
+  const final = bodyOf(await runCli(['generate', 'draft-final', 'run_k45', '--no-wait']), '/videos/generations/run_k45/final');
+  assert.deepEqual(final, {});
+  const quoted = bodyOf(await runCli(['cost', 'draft-final', 'run_k45']), '/videos/generations/run_k45/final/estimate');
+  assert.deepEqual(quoted, {});
+});
+
 test('draftFinalPath refuses anything that is not an id', () => {
   assert.equal(draftFinalPath(' run_x1 '), '/videos/generations/run_x1/final');
   assert.equal(draftFinalPath('vid_9', true), '/videos/generations/vid_9/final/estimate');
