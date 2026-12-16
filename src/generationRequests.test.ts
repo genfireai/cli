@@ -709,6 +709,20 @@ test('--draft rides generate AND cost identically, and is absent without the fla
   assert.equal('draft' in plain, false);
 });
 
+test('Happy Wan Prime --hdr and -r 4k_hdr ride generate AND cost identically', async () => {
+  for (const flags of [
+    ['-m', 'video.happy_wan_prime', '-d', '5', '-r', '4k', '--hdr'],
+    ['-m', 'video.happy_wan_prime', '-d', '5', '-r', '4k_hdr'],
+  ]) {
+    const gen = bodyOf(await runCli(['generate', 'video', 'a lighthouse', ...flags, '--no-wait']), '/videos/generations');
+    const est = bodyOf(await runCli(['cost', 'video', 'a lighthouse', ...flags]), '/models/estimate-cost');
+    const { prompt: _prompt, ...genRest } = gen;
+    assert.deepEqual(genRest, est, flags.join(' '));
+    assert.equal(est.resolution, flags[flags.indexOf('-r') + 1]);
+    assert.equal(est.hdr, flags.includes('--hdr') ? true : undefined);
+  }
+});
+
 test('draft-final renders and prices the draft by id, keyed, with --project filed', async () => {
   const calls = await runCli(['generate', 'draft-final', 'run_draft1', '--no-wait', '--project', 'proj_1']);
   const final = calls.find((c) => c.method === 'POST' && c.url.endsWith('/videos/generations/run_draft1/final'));
