@@ -308,7 +308,7 @@ export function registerGenerateCommands(program: Command): void {
         { idempotencyKey: idempotencyKeyOf(opts) }
       );
       if (opts.draft) {
-        process.stderr.write(`${dim(isKling45Alias(opts.model) ? 'Draft (480p). For the 1080p final of this shot (within 14 days):' : 'Draft (480p). For the 1080p (or --resolution 4k) final of this shot:')} genfire generate draft-final ${run.id}\n`);
+        process.stderr.write(`${dim(isKling45Alias(opts.model) ? 'Draft (480p). For the 1080p final of this shot (within 1 hour of it finishing):' : 'Draft (480p). For the 1080p (or --resolution 4k) final of this shot:')} genfire generate draft-final ${run.id}\n`);
       }
       await maybeFinish(client, run.id, 'video', opts);
     });
@@ -318,7 +318,7 @@ export function registerGenerateCommands(program: Command): void {
   // would only 400, and it has no quote token to spend.
   generate
     .command('draft-final <draftId>')
-    .description('Render the native 1080p (or --resolution 4k) FINAL of a Seedance 2.5 or Kling 4.5 Preview draft (a `generate video --draft` run): the same shot — prompt, frames / references, duration, ratio, seed, audio — as a new run. Bills what a direct render at that resolution costs; price it first with `genfire cost draft-final <draftId>`. Within 7 days of the draft (Kling 4.5: 14 days, 1080p only)')
+    .description('Render the native 1080p (or --resolution 4k) FINAL of a Seedance 2.5 or Kling 4.5 Preview draft (a `generate video --draft` run): the same shot — prompt, frames / references, duration, ratio, seed, audio — as a new run. Bills what a direct render at that resolution costs; price it first with `genfire cost draft-final <draftId>`. Within 7 days of the draft (Kling 4.5: 1 hour, 1080p only)')
     .option('-r, --resolution <resolution>', 'Final resolution: 1080p (default) or 4k (Seedance 2.5 only — a Kling 4.5 final is always 1080p)')
     .option('-o, --output <path>', 'Where to save the output. Single file path or directory; defaults to cwd')
     .option('--no-download', "Don't download outputs locally; only print the URLs")

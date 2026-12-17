@@ -50,7 +50,7 @@ test('an end frame alone is fine on Kling 4.5 (its image-to-video); Kling 4.0 st
 });
 
 // Draft mode (founder 2026-12-15): `--draft` is a 480p preview on Kling 4.5
-// too, finished to 1080p (only) within 14 days by `generate draft-final`.
+// too, finished to 1080p (only) within 1 hour by `generate draft-final`.
 
 test('--draft on Kling 4.5 passes the CLI\'s checks and reaches the body', async () => {
   assert.doesNotThrow(() => validateVideoFlags({ model: 'video.kling_v4_5', draft: true }));
@@ -60,19 +60,19 @@ test('--draft on Kling 4.5 passes the CLI\'s checks and reaches the body', async
   assert.equal(plain.draft, undefined, '480p alone never turns a draft on');
 });
 
-test('help for --draft, generate draft-final and cost draft-final names Kling 4.5 (1080p only, 14 days)', () => {
+test('help for --draft, generate draft-final and cost draft-final names Kling 4.5 (1080p only, 1 hour)', () => {
   const program = new Command();
   registerGenerateCommands(program);
   registerCostCommand(program);
   const sub = (parent: string, name: string) => program.commands.find((c) => c.name() === parent)!.commands.find((c) => c.name() === name)!;
   const draftFlag = sub('generate', 'video').options.find((o) => o.long === '--draft')!;
   assert.match(draftFlag.description, /video\.kling_v4_5/);
-  assert.match(draftFlag.description, /Kling 4\.5 1080p only, within 14 days/);
+  assert.match(draftFlag.description, /Kling 4\.5 1080p only, within 1 hour/);
   assert.match(draftFlag.description, /within 7 days/, 'Seedance keeps its 7 days');
   for (const [parent, name] of [['generate', 'draft-final'], ['cost', 'draft-final']] as const) {
     const cmd = sub(parent, name);
     assert.match(cmd.description(), /Kling 4\.5 Preview draft/, `${parent} ${name}`);
-    assert.match(cmd.description(), /14 days/, `${parent} ${name}`);
+    assert.match(cmd.description(), /1 hour/, `${parent} ${name}`);
     const res = cmd.options.find((o) => o.long === '--resolution')!;
     assert.match(res.description, /Kling 4\.5 final is always 1080p/, `${parent} ${name}`);
   }

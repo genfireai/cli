@@ -105,7 +105,7 @@ export function registerCostCommand(program: Command): void {
   // own request, so it takes the draft's id rather than generation flags.
   cost
     .command('draft-final <draftId>')
-    .description('Price the 1080p (or --resolution 4k) final of a Seedance 2.5 or Kling 4.5 Preview draft (a `generate video --draft` run id) and show until when it can be made (Seedance 2.5: 7 days; Kling 4.5: 14 days, 1080p only)')
+    .description('Price the 1080p (or --resolution 4k) final of a Seedance 2.5 or Kling 4.5 Preview draft (a `generate video --draft` run id) and show until when it can be made (Seedance 2.5: 7 days; Kling 4.5: 1 hour, 1080p only)')
     .option('-r, --resolution <resolution>', 'Final resolution to price: 1080p (default) or 4k (Seedance 2.5 only — a Kling 4.5 final is always 1080p)')
     .action(async (draftId: string, opts: { resolution?: string }) => {
       const path = draftFinalPath(draftId, true);
