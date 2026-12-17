@@ -275,6 +275,19 @@ export function isKlingImage4Alias(model?: string): boolean {
   return String(model ?? '').trim().toLowerCase() === KLING_IMAGE4_ALIAS;
 }
 
+// ─── Meta Muse Image 2 (image.muse_image_2) ─────────────────────────────────
+// Mirrored from backend/src/lib/models/museImage2.ts, which this package
+// cannot import: 1-10 images a request, edits from 1-10 images (-i), any ratio
+// from 1:4 to 4:1 (the API writes and clamps it). Exact match: never Muse Image
+// 1 (image.muse_image), never the Muse Video 2 ids.
+export const MUSE_IMAGE2_ALIAS = 'image.muse_image_2';
+const MUSE_IMAGE2_MAX_COUNT = 10;
+
+/** Muse Image 2's public alias, and nothing else. */
+export function isMuseImage2Alias(model?: string): boolean {
+  return String(model ?? '').trim().toLowerCase() === MUSE_IMAGE2_ALIAS;
+}
+
 // ─── Nano Banana 3 (image.nano_banana_3 and its utility ids) ─────────────────
 // Mirrored from backend/src/lib/models/nanoBanana3.ts, which this package
 // cannot import. The API stays the validator of record: it clamps layers to
@@ -421,10 +434,10 @@ export function addImageRequestOptions(cmd: Command): Command {
     .option('-a, --aspect-ratio <ratio>', 'Aspect ratio (16:9, 9:16, 1:1, …; see limits in `genfire models get`; default 16:9). A ONE-clip Genjudo run (video.seedance_2_5, exactly one --ref-video, --task reference / none or editing) defaults to auto — the clip\'s own frame, the same default the API applies')
     // No commander default: 1 is applied in the builder, so a --series run
     // without -n can leave the set size to the API (4).
-    .option('-n, --count <n>', `Number of images, 1-${IMAGE_MAX_COUNT} (default 1). ${KLING_IMAGE4_ALIAS}: 1-9, or with --series the set size, 2-${KLING_IMAGE4_MAX_COUNT} (default 4)`)
+    .option('-n, --count <n>', `Number of images, 1-${IMAGE_MAX_COUNT} (default 1). ${KLING_IMAGE4_ALIAS}: 1-9, or with --series the set size, 2-${KLING_IMAGE4_MAX_COUNT} (default 4). ${MUSE_IMAGE2_ALIAS}: 1-${MUSE_IMAGE2_MAX_COUNT}`)
     .option(
       '-i, --image <urlOrPath>',
-      `Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 / 4.6 = the source plus up to 4 references (3 with --mask); Ideogram Vector = up to 5 references; ${KLING_IMAGE4_ALIAS} = up to 10 together with --element, cited @Image1, @Image2…)`,
+      `Source/reference image: URL, local path (auto-uploaded) or a completed run id. Repeat for a multi-image edit (up to 14; GPT Image 2 / 2.5 / 2.6 / Seedream / Qwen / Nano Banana — Grok uses the first 3; Ideogram 4.5 / 4.6 = the source plus up to 4 references (3 with --mask); Ideogram Vector = up to 5 references; ${KLING_IMAGE4_ALIAS} = up to 10 together with --element, cited @Image1, @Image2…; ${MUSE_IMAGE2_ALIAS} = up to 10)`,
       collect,
       [] as string[]
     )
@@ -474,7 +487,7 @@ export function addImageRequestOptions(cmd: Command): Command {
 
 /** Validation that needs no network — runs before any upload. */
 export function validateImageFlags(opts: ImageFlags): void {
-  const maxCount = isKlingImage4Alias(opts.model) ? KLING_IMAGE4_MAX_COUNT : IMAGE_MAX_COUNT;
+  const maxCount = isKlingImage4Alias(opts.model) ? KLING_IMAGE4_MAX_COUNT : isMuseImage2Alias(opts.model) ? MUSE_IMAGE2_MAX_COUNT : IMAGE_MAX_COUNT;
   const count = num(opts.count ?? '1', '--count', { int: true, min: 1, max: maxCount });
   void count;
   // More than 7 subjects / 3 angles are trimmed with a note in buildImageElements (adapt, don't refuse);
@@ -749,21 +762,21 @@ export function addVideoRequestOptions(cmd: Command): Command {
   cmd
     .option('-m, --model <model>', 'Public model alias, e.g. video.kling_v4 (default: the API default video model)')
     .option('-a, --aspect-ratio <ratio>', 'Aspect ratio (16:9, 9:16, 1:1, …; see limits in `genfire models get`; default 16:9). Genjudo runs (video.seedance_2_5 / video.seedance_2_5_flash with a --ref-video, any --task) default to auto: the clip\'s own frame — the API applies the same default to a one-clip run')
-    .option('-d, --duration <seconds>', 'Duration in seconds (model-dependent; default 5 — on video.seedance_2_5 / _flash too, which never pick their own length; up to 45 on video.happy_wan* and video.kling_v4_5). video.seedance_2_5 / _flash with exactly one --ref-video, --task reference (or no --task) and -a left off (or auto) defaults to the clip\'s own measured length instead (the API also follows the clip when -a is the clip\'s own ratio) — rounded up to a whole second, 4-30, whether or not the clip\'s sound is kept — the same default the API applies')
-    .option('-r, --resolution <resolution>', `Output resolution, model-dependent (e.g. 480p, 720p, 1080p, 4k; 480p or 720p on video.seedance_2_5_flash, where higher runs at 720p; 480p, 720p (the default) or 1080p on ${HAPPY_WAN_ALIAS} / _edit / _extend, where 2k / 4k run (and bill) at 1080p; 480p, 720p (the default), 1080p, 4k or 4k_hdr (4K HDR — or 4k with --hdr) on ${HAPPY_WAN_PRIME_ALIAS} / _edit / _extend; ${H3_MAX_RECAST_RESOLUTIONS.join(' or ')} on ${H3_MAX_RECAST_ALIAS}). Higher resolutions cost more credits.`)
+    .option('-d, --duration <seconds>', 'Duration in seconds (model-dependent; default 5 — on video.seedance_2_5 / _flash too, which never pick their own length; up to 45 on video.happy_wan* and video.kling_v4_5; 4-30 on video.muse_video_2*, where an _edit with -d left off runs its source\'s length). video.seedance_2_5 / _flash with exactly one --ref-video, --task reference (or no --task) and -a left off (or auto) defaults to the clip\'s own measured length instead (the API also follows the clip when -a is the clip\'s own ratio) — rounded up to a whole second, 4-30, whether or not the clip\'s sound is kept — the same default the API applies')
+    .option('-r, --resolution <resolution>', `Output resolution, model-dependent (e.g. 480p, 720p, 1080p, 4k; 480p or 720p on video.seedance_2_5_flash, where higher runs at 720p; 480p, 720p (the default) or 1080p on ${HAPPY_WAN_ALIAS} / _edit / _extend, where 2k / 4k run (and bill) at 1080p; 480p, 720p (the default), 1080p, 4k or 4k_hdr (4K HDR — or 4k with --hdr) on ${HAPPY_WAN_PRIME_ALIAS} / _edit / _extend; ${H3_MAX_RECAST_RESOLUTIONS.join(' or ')} on ${H3_MAX_RECAST_ALIAS}; 720p only on ${MUSE_VIDEO2_ALIAS} / _edit / _extend, where any other value runs (and bills) 720p). Higher resolutions cost more credits.`)
     .option('--hdr', `Happy Wan Prime only, with -r 4k (${HAPPY_WAN_PRIME_ALIAS} / _edit / _extend): render 4K HDR — sends hdr: true, the same render and price as -r 4k_hdr. No effect without 4k or on any other model`)
     .option('-i, --image <urlOrPath>', 'Start frame (image-to-video): URL, local path (auto-uploaded) or a completed run id — e.g. a video run\'s last_frame_url to continue that shot. On video.seedance_2_5 / _flash with any --ref-image / --ref-video / --ref-audio it is not animated: the API adds it to the reference images after your --ref-image list, as the next @ImageN')
-    .option('--end-image <urlOrPath>', 'Last frame the clip lands on, paired with --image (or --start-image on Kling O3 / Kling 4.0); on video.kling_v4 it also rides beside --ref-image / --ref-video / --elements-file, start optional (each frame counts toward its 10 images). Supported where capabilities.end_frame is true (Seedance, Kling V3/O3/2.6/4.0/4.5, Hailuo 03/02 Standard, Flux 3 Max). On video.happy_wan it works alone too (image-to-video) or beside references; on video.kling_v4_5 it works alone too')
+    .option('--end-image <urlOrPath>', 'Last frame the clip lands on, paired with --image (or --start-image on Kling O3 / Kling 4.0); on video.kling_v4 it also rides beside --ref-image / --ref-video / --elements-file, start optional (each frame counts toward its 10 images). Supported where capabilities.end_frame is true (Seedance, Kling V3/O3/2.6/4.0/4.5, Hailuo 03/02 Standard, Flux 3 Max). On video.happy_wan it works alone too (image-to-video) or beside references; on video.kling_v4_5 it works alone too; video.muse_video_2* pins no end frame, so it is sent as the next reference image (alone too)')
     .option('--start-image <urlOrPath>', 'Kling O3 / Kling 4.0 structured start frame (start_image_url) — use with --elements-file / --multi-prompt; other models take --image')
     .option('--first-frame <urlOrPath>', 'First frame of a first/last-frame clip (needs --last-frame; models with capabilities.first_last_frame)')
     .option('--last-frame <urlOrPath>', 'Last frame of a first/last-frame clip (needs --first-frame)')
-    .option('--source-video <urlOrPath>', `Source clip to edit / extend / restyle / recast (video-to-video models — capabilities.source_video). Source-tracking edits bill the clip's measured length. On ${KLING4_ALIAS} / video.kling_v4_flash it makes the run a video EDIT: the clip to change (cite it as @Video1; 3-30s, Flash 3-20s — a longer one is cut to fit), the prompt describes the change, --ref-video clips become @Video2… (up to 4), and with -d left off the output runs the clip's length. On ${HAPPY_WAN_ALIAS}_edit / ${HAPPY_WAN_ALIAS}_prime_edit it is the clip to change ("Video 1"; the output runs its length, prompt required) and on ${HAPPY_WAN_ALIAS}_extend / ${HAPPY_WAN_ALIAS}_prime_extend the clip to continue (-d is the NEW segment, 2-45s, and only that segment comes back; it takes reference clips only — --ref-image / --ref-audio are left out); --ref-video clips follow as "Video 2"… (up to 9, 45s total with the source). On ${H3_MAX_RECAST_ALIAS} it is the clip whose people are recast (5-30s, no single shot over 15s; billed per second of it) — pass the photos with --ref-image and "" as the prompt if you have nothing to add. On ${H3_MAX_RELIGHT_ALIAS} it is the clip to relight (up to 15s; billed per second of it) — pass ONE lighting image with --ref-image and "" as the prompt`)
+    .option('--source-video <urlOrPath>', `Source clip to edit / extend / restyle / recast (video-to-video models — capabilities.source_video). Source-tracking edits bill the clip's measured length. On ${KLING4_ALIAS} / video.kling_v4_flash it makes the run a video EDIT: the clip to change (cite it as @Video1; 3-30s, Flash 3-20s — a longer one is cut to fit), the prompt describes the change, --ref-video clips become @Video2… (up to 4), and with -d left off the output runs the clip's length. On ${HAPPY_WAN_ALIAS}_edit / ${HAPPY_WAN_ALIAS}_prime_edit it is the clip to change ("Video 1"; the output runs its length, prompt required) and on ${HAPPY_WAN_ALIAS}_extend / ${HAPPY_WAN_ALIAS}_prime_extend the clip to continue (-d is the NEW segment, 2-45s, and only that segment comes back; it takes reference clips only — --ref-image / --ref-audio are left out); --ref-video clips follow as "Video 2"… (up to 9, 45s total with the source). On ${MUSE_VIDEO2_ALIAS}_edit it is the clip to change (@Video1, prompt required; --ref-video clips follow from @Video2, 5 clips and 30s total with the source — cut to fit, a clip under 4s is held to 4s; with -d left off the output runs its length) and on ${MUSE_VIDEO2_ALIAS}_extend the clip to continue (only its last 30s are read; -d is the NEW clip, 4-30s, and only that clip comes back; --ref-image / --ref-audio allowed); both bill output + input clip seconds. On ${H3_MAX_RECAST_ALIAS} it is the clip whose people are recast (5-30s, no single shot over 15s; billed per second of it) — pass the photos with --ref-image and "" as the prompt if you have nothing to add. On ${H3_MAX_RELIGHT_ALIAS} it is the clip to relight (up to 15s; billed per second of it) — pass ONE lighting image with --ref-image and "" as the prompt`)
     .option('--source-trim-start <seconds>', `Kling 4.0 / Flash edit (${KLING4_ALIAS} / video.kling_v4_flash with --source-video) and Happy Wan Edit / Extend: second of the clip where the part to edit starts (default 0). Only the window is sent, and billed; other models ignore it`)
     .option('--source-trim-duration <seconds>', 'Kling 4.0 / Flash edit and Happy Wan Edit / Extend: seconds of --source-video to use, from --source-trim-start (default: to the clip\'s end, at most 30s / Flash 20s; 45s on Happy Wan). With -d left off a Kling 4 edit runs this length')
-    .option('--ref-image <urlOrPath...>', `Reference image URL(s), local paths or run ids — cite in the prompt as Image 1, Image 2, … (Hailuo 03, Wan 3.0) or @Image1, @Image2, … (Seedance). Up to 9 on most models, 10 on Wan 3.0 / Omni Flash 1.1 / Kling 4.0 / video.seedance_2_5_flash, 30 on video.seedance_2_5. On ${H3_MAX_RECAST_ALIAS} these are the new cast: 1-${H3_MAX_RECAST_MAX_REFERENCE_IMAGES} photos, one per person, replacing the main people left to right`)
-    .option('--ref-video <urlOrPath...>', 'Reference clip URL(s), local paths or run ids — cite as Video 1… (Hailuo 03, Wan 3.0) or @Video1… (Seedance). Up to 3 on Hailuo 03 and Seedance 2.0, 5 on Wan 3.0 (15s total), 5 on video.kling_v4 (cite as @Video1…; each 3-30s, 30s TOTAL together with element videos — a longer pool is trimmed to fit), 10 on video.seedance_2_5 (each 2-30s, 30s TOTAL across the pool), 5 on video.seedance_2_5_flash (same rules), 10 on video.happy_wan (cite as Video 1…; 45s TOTAL, cut to fit). On video.seedance_2_5 / _flash this is also the clip --task edits, extends or transfers motion from: --task editing and extension take exactly ONE clip, and an edit needs at least 4s of it. A prompt typed after this list is picked out of it (or put the prompt first)')
+    .option('--ref-image <urlOrPath...>', `Reference image URL(s), local paths or run ids — cite in the prompt as Image 1, Image 2, … (Hailuo 03, Wan 3.0) or @Image1, @Image2, … (Seedance). Up to 9 on most models, 10 on Wan 3.0 / Omni Flash 1.1 / Kling 4.0 / video.seedance_2_5_flash, 30 on video.seedance_2_5, 20 on ${MUSE_VIDEO2_ALIAS}* (cite as @Image1…). On ${H3_MAX_RECAST_ALIAS} these are the new cast: 1-${H3_MAX_RECAST_MAX_REFERENCE_IMAGES} photos, one per person, replacing the main people left to right`)
+    .option('--ref-video <urlOrPath...>', 'Reference clip URL(s), local paths or run ids — cite as Video 1… (Hailuo 03, Wan 3.0) or @Video1… (Seedance). Up to 3 on Hailuo 03 and Seedance 2.0, 5 on Wan 3.0 (15s total), 5 on video.kling_v4 (cite as @Video1…; each 3-30s, 30s TOTAL together with element videos — a longer pool is trimmed to fit), 10 on video.seedance_2_5 (each 2-30s, 30s TOTAL across the pool), 5 on video.seedance_2_5_flash (same rules), 10 on video.happy_wan (cite as Video 1…; 45s TOTAL, cut to fit), 5 on video.muse_video_2 (cite as @Video1…; each at least 4s — shorter is held to 4s — 30s TOTAL, cut to fit; billed per input second; 4 beside the source on video.muse_video_2_edit, none on _extend). On video.seedance_2_5 / _flash this is also the clip --task edits, extends or transfers motion from: --task editing and extension take exactly ONE clip, and an edit needs at least 4s of it. A prompt typed after this list is picked out of it (or put the prompt first)')
     .option('--ref-video-trim <spec...>', 'Time window for a --ref-video clip, as N:START-END in seconds (0-based N), e.g. --ref-video-trim 1:3-8 uses seconds 3–8 of the second clip. Only the window is sent. Must fit the model\'s per-clip cap (3s Omni Flash 1.1, 15s Hailuo 03 / Wan 3.0, 30s Seedance 2.0; 2-30s on video.seedance_2_5 / _flash, where every window shares the 30s pool)')
-    .option('--ref-audio <urlOrPath...>', 'Reference audio URL(s), local paths or run ids — cite as Audio 1… (Hailuo 03, Wan 3.0) or @Audio1… (Seedance). Up to 3 on Hailuo 03 and Seedance 2.0 (2-15s each), 10 on video.seedance_2_5 (each 2-30s and ≤15 MB, 30s TOTAL across the pool), 5 on video.seedance_2_5_flash (same rules), 5 on Wan 3.0 (15s total), 10 on video.happy_wan* (cite as Audio 1…; none on Happy Wan Extend, which takes reference clips only). Gives a character a consistent voice. Needs at least one --ref-image or --ref-video alongside it (or, on Happy Wan Edit, the --source-video)')
+    .option('--ref-audio <urlOrPath...>', 'Reference audio URL(s), local paths or run ids — cite as Audio 1… (Hailuo 03, Wan 3.0) or @Audio1… (Seedance). Up to 3 on Hailuo 03 and Seedance 2.0 (2-15s each), 10 on video.seedance_2_5 (each 2-30s and ≤15 MB, 30s TOTAL across the pool), 5 on video.seedance_2_5_flash (same rules), 5 on Wan 3.0 (15s total), 10 on video.happy_wan* (cite as Audio 1…; none on Happy Wan Extend, which takes reference clips only), 5 on video.muse_video_2* (cite as @Audio1…; the first 30s of each is used). Gives a character a consistent voice. Needs at least one --ref-image or --ref-video alongside it (or, on Happy Wan Edit, the --source-video) — except on video.muse_video_2*, which takes it alone')
     .option('--keyframe <FRAME:urlOrPath>', 'Pin an image at a 24 fps frame index, e.g. --keyframe 0:start.png --keyframe 96:end.png (Flux 3 / Flux 3 Max keyframes-to-video; capabilities.keyframes). Repeatable', collect, [] as string[])
     .option('--draft-cache-url <url>', 'Flux 3 draft-enhance: the draft_cache_url a previous /draft run returned')
     .option('--file-url <urlOrPath>', 'Document to ground the clip on (Wan 3.0 reference-to-video; turns thinking on)')
@@ -819,6 +832,26 @@ const HAPPY_WAN_MAX_SECONDS = 45;
 /** The Happy Wan row a model alias names (either tier: standard or Prime), or null. */
 export function happyWanRow(model?: string): 'generate' | 'edit' | 'extend' | null {
   const m = /^video\.happy_wan(?:_prime)?(?:_(edit|extend))?$/.exec(String(model ?? '').trim().toLowerCase());
+  if (!m) return null;
+  return m[1] === 'edit' ? 'edit' : m[1] === 'extend' ? 'extend' : 'generate';
+}
+
+// ─── Meta Muse Video 2 (video.muse_video_2 / _edit / _extend) ───────────────
+// Mirrored from backend/src/lib/models/museVideo2.ts, which this package
+// cannot import. 720p only, 4-30 whole seconds (the API clamps), sound always
+// generated — no audio toggle, so --no-audio is not sent. The main row takes
+// text, a first frame, or references (up to 20 --ref-image / 5 --ref-audio /
+// 5 --ref-video, cited @Image1 / @Audio1 / @Video1), its mode following the
+// media. An end frame rides as a reference image (alone too) — the API adapts
+// it, as it does audio-only references. _edit changes --source-video (@Video1;
+// more clips follow from @Video2), _extend continues it (image / audio
+// references allowed; only the new clip comes back).
+export const MUSE_VIDEO2_ALIAS = 'video.muse_video_2';
+const MUSE_VIDEO2_MAX_SECONDS = 30;
+
+/** The Muse Video 2 row a model alias names, or null. Exact: never Muse Image (1 or 2). */
+export function museVideo2Row(model?: string): 'generate' | 'edit' | 'extend' | null {
+  const m = /^video\.muse_video_2(?:_(edit|extend))?$/.exec(String(model ?? '').trim().toLowerCase());
   if (!m) return null;
   return m[1] === 'edit' ? 'edit' : m[1] === 'extend' ? 'extend' : 'generate';
 }
@@ -968,8 +1001,10 @@ export function validateVideoFlags(opts: VideoFlags): void {
   // Happy Wan takes a last frame ALONE (image-to-video) and beside anything
   // else (it rides as the next reference image) — the API adapts it.
   const hwRow = happyWanRow(opts.model);
-  // Kling 4.5 Preview takes an end frame ALONE too (its image-to-video).
-  if (opts.endImage && !opts.image && !opts.startImage && !kling4EndBesideReferences && !hwRow && !isKling45Alias(opts.model)) {
+  // Kling 4.5 Preview takes an end frame ALONE too (its image-to-video); Muse
+  // Video 2 sends it as a reference image, alone or beside anything.
+  const museRow = museVideo2Row(opts.model);
+  if (opts.endImage && !opts.image && !opts.startImage && !kling4EndBesideReferences && !hwRow && !isKling45Alias(opts.model) && !museRow) {
     throw new CliError(
       '--end-image is the LAST frame of an image-to-video clip. Pair it with --image (or --start-image on Kling O3 / Kling 4.0), or on video.kling_v4 send it beside --ref-image / --ref-video / --elements-file.',
       'missing_start_frame'
@@ -979,8 +1014,9 @@ export function validateVideoFlags(opts: VideoFlags): void {
     throw new CliError('--first-frame and --last-frame must be passed together.', 'invalid_first_last_frame');
   }
   // A Happy Wan Edit / Extend source IS the visual reference ("Video 1").
+  // Muse Video 2 takes reference audio alone (its reference-to-video does).
   if (opts.refAudio?.length && !opts.refImage?.length && !opts.refVideo?.length
-    && !((hwRow === 'edit' || hwRow === 'extend') && opts.sourceVideo)) {
+    && !((hwRow === 'edit' || hwRow === 'extend') && opts.sourceVideo) && !museRow) {
     throw new CliError(
       '--ref-audio cannot be the only reference. Add at least one --ref-image or --ref-video.',
       'invalid_reference_audio'
@@ -1026,8 +1062,8 @@ export function validateVideoFlags(opts: VideoFlags): void {
     throw new CliError('Pass --camera-path OR --camera-trajectory, not both.', 'invalid_camera_trajectory');
   }
   // Happy Wan runs up to 45 s (the API clamps it into 2-45), Kling 4.5 too
-  // (3-45); 30 elsewhere.
-  num(opts.duration, '--duration', { int: true, min: 1, max: hwRow ? HAPPY_WAN_MAX_SECONDS : isKling45Alias(opts.model) ? KLING45_MAX_SECONDS : 30 });
+  // (3-45); 30 elsewhere — Muse Video 2 included (the API clamps 1-3 to 4).
+  num(opts.duration, '--duration', { int: true, min: 1, max: hwRow ? HAPPY_WAN_MAX_SECONDS : isKling45Alias(opts.model) ? KLING45_MAX_SECONDS : museVideo2Row(opts.model) ? MUSE_VIDEO2_MAX_SECONDS : 30 });
   const insertWindow = parseInsertWindow(opts);
   if (opts.colorMatch === false && !insertWindow) {
     throw new CliError('--no-color-match is an H3 Max Insert setting — pass it with --insert-start / --insert-resume.', 'unsupported_color_match');
@@ -1270,8 +1306,9 @@ export async function buildVideoRequest(
     // quote fingerprint keys generate_audio only when it is a boolean — so
     // sending `true` by default made every default quote unspendable. Kling
     // 4.0 has no audio toggle at all (the API ignores it), so --no-audio is
-    // not sent there — nor on Kling 4.5, whose sound is always generated.
-    generate_audio: isKling4Alias(opts.model) || isKling45Alias(opts.model) ? undefined : opts.audio === false ? false : genjudo.generate_audio,
+    // not sent there — nor on Kling 4.5 or Muse Video 2, whose sound is always
+    // generated.
+    generate_audio: isKling4Alias(opts.model) || isKling45Alias(opts.model) || museVideo2Row(opts.model) ? undefined : opts.audio === false ? false : genjudo.generate_audio,
     // video.seedance_2_5 / _flash have no encode setting: --bitrate has no effect there,
     // so it is not sent (the same body for `cost video` and `generate video`).
     bitrate_mode: isGenjudoModel(opts.model) ? undefined : (opts.bitrate ?? opts.bitrateMode),
