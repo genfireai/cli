@@ -1094,7 +1094,13 @@ const GENJUDO_FLASH_MODEL = 'video.seedance_2_5_flash';
  * 4k with no draft. Everything below treats it as 2.5.
  */
 export const SEEDANCE_26_ALIAS = 'video.seedance_2_6';
-const GENJUDO_MODELS: ReadonlySet<string> = new Set([GENJUDO_MODEL, GENJUDO_FLASH_MODEL, SEEDANCE_26_ALIAS]);
+/**
+ * Seedance 2.6 Flash (its own launch flag, admins first; Atlas only): 2.6's
+ * request shape, `task` and one-clip defaults at 720p / 1080p, smaller
+ * reference pools, no draft. Everything below treats it as 2.5 too.
+ */
+export const SEEDANCE_26_FLASH_ALIAS = 'video.seedance_2_6_flash';
+const GENJUDO_MODELS: ReadonlySet<string> = new Set([GENJUDO_MODEL, GENJUDO_FLASH_MODEL, SEEDANCE_26_ALIAS, SEEDANCE_26_FLASH_ALIAS]);
 // Shortest / longest single Seedance 2.5 pass — the web Genjudo's
 // GEDI_MIN/MAX_DURATION_SECONDS (frontend buildGediRequest). Flash shares both.
 const GENJUDO_MIN_SECONDS = 4;

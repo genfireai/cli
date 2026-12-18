@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildVideoRequest, isGenjudoModel, SEEDANCE_26_ALIAS, validateVideoFlags } from './generationRequests.js';
+import { buildVideoRequest, isGenjudoModel, SEEDANCE_26_ALIAS, SEEDANCE_26_FLASH_ALIAS, validateVideoFlags } from './generationRequests.js';
 
 // Seedance 2.6 (video.seedance_2_6): 2.5's successor with the same Genjudo
 // request shape, `task` and one-clip defaults. The API hides it until an
@@ -42,5 +42,24 @@ test('--keep-clip-audio is a Genjudo option on 2.6; --bitrate is not sent', asyn
 test('resolution is passed through for the API to fit (480p adapts to 720p there, never a CLI refusal)', async () => {
   assert.doesNotThrow(() => validateVideoFlags({ model: SEEDANCE_26_ALIAS, resolution: '480p' }));
   const body = await buildVideoRequest({ model: SEEDANCE_26_ALIAS, resolution: '4k' }, passthrough);
+  assert.equal(body.resolution, '4k');
+});
+
+// Seedance 2.6 Flash (video.seedance_2_6_flash, its own launch flag; Atlas
+// only): the same Genjudo shape — the CLI builds 2.6's body with its alias.
+test('the 2.6 Flash alias is a Genjudo model with 2.6\'s body apart from the model', async () => {
+  assert.equal(SEEDANCE_26_FLASH_ALIAS, 'video.seedance_2_6_flash');
+  assert.equal(isGenjudoModel(' Video.Seedance_2_6_Flash '), true);
+  const flags = { refVideo: ['https://cdn.example/dance.mp4'], refImage: ['https://cdn.example/me.jpg'] };
+  const ctx = { inspectMedia: inspectClip(7.4, true) };
+  const flash = await buildVideoRequest({ model: SEEDANCE_26_FLASH_ALIAS, ...flags }, passthrough, ctx);
+  const v26 = await buildVideoRequest({ model: SEEDANCE_26_ALIAS, ...flags }, passthrough, ctx);
+  const { model, ...restFlash } = flash;
+  const { model: _v26, ...rest26 } = v26;
+  assert.equal(model, SEEDANCE_26_FLASH_ALIAS);
+  assert.deepEqual(restFlash, rest26);
+  assert.doesNotThrow(() => validateVideoFlags({ model: SEEDANCE_26_FLASH_ALIAS, refVideo: ['a.mp4'], keepClipAudio: true }));
+  // A 4k is passed through for the API to fit (it steps down to 1080p there).
+  const body = await buildVideoRequest({ model: SEEDANCE_26_FLASH_ALIAS, resolution: '4k' }, passthrough);
   assert.equal(body.resolution, '4k');
 });
