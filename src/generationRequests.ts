@@ -1087,13 +1087,20 @@ const GENJUDO_MODEL = 'video.seedance_2_5';
 // defaults (the API gates both on the 2.5 engine family), at 480p / 720p with
 // smaller reference pools and no draft. Everything below treats it as 2.5.
 const GENJUDO_FLASH_MODEL = 'video.seedance_2_5_flash';
-const GENJUDO_MODELS: ReadonlySet<string> = new Set([GENJUDO_MODEL, GENJUDO_FLASH_MODEL]);
+/**
+ * Seedance 2.6 (admins first — the API treats it as unknown until it is
+ * launched): 2.5's successor with the same request shape, `task` and one-clip
+ * defaults (the API gates them on the 2.5-shaped family), at 720p / 1080p /
+ * 4k with no draft. Everything below treats it as 2.5.
+ */
+export const SEEDANCE_26_ALIAS = 'video.seedance_2_6';
+const GENJUDO_MODELS: ReadonlySet<string> = new Set([GENJUDO_MODEL, GENJUDO_FLASH_MODEL, SEEDANCE_26_ALIAS]);
 // Shortest / longest single Seedance 2.5 pass — the web Genjudo's
 // GEDI_MIN/MAX_DURATION_SECONDS (frontend buildGediRequest). Flash shares both.
 const GENJUDO_MIN_SECONDS = 4;
 const GENJUDO_MAX_SECONDS = 30;
 
-function isGenjudoModel(model?: string): boolean {
+export function isGenjudoModel(model?: string): boolean {
   return GENJUDO_MODELS.has(String(model ?? '').trim().toLowerCase());
 }
 
