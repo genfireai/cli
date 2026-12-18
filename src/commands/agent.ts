@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import { publicApiRequest } from '../client.js';
+import { addHostSetupOptions, runSetupCommand } from './mcp.js';
 import { CliError } from '../errors.js';
 import { bold, cyan, dim, green, printResult, printTable, red, yellow } from '../output.js';
 
@@ -95,7 +96,20 @@ function renderSession(session: AgentSession): void {
 export function registerAgentCommand(program: Command): void {
   const agent = program
     .command('agent')
-    .description('The Genfire agent: give it a job and read what it made (spends within --max-credits)');
+    .description('Set Genfire up in your coding agents (agent setup), or drive the Genfire agent: give it a job and read what it made (spends within --max-credits)');
+
+  // `genfire agent setup` — Genfire in every coding agent on this machine:
+  // the MCP server (hostSetup / mcpHosts) plus the Genfire skills (the
+  // genfireai/skills Claude Code plugin, or `npx skills` for the others).
+  addHostSetupOptions(
+    agent
+      .command('setup')
+      .description('Add Genfire to the AI hosts on this machine: the MCP server in each host found (or --client) plus the Genfire skills (Claude Code plugin; npx skills for Codex, Cursor, VS Code, Gemini CLI, Windsurf). Idempotent; --dry-run shows the plan')
+      .option('--no-skills', 'Only the MCP server (same as genfire mcp setup)')
+      .option('--no-mcp', 'Only the skills')
+  ).action(async (flags: { client?: string[]; apiKey?: string; oauth?: boolean; url?: string; endpoint?: string; dryRun?: boolean; yes?: boolean; skills?: boolean; mcp?: boolean }) => {
+    await runSetupCommand('agent_setup', flags);
+  });
 
   agent
     .command('send <message>')

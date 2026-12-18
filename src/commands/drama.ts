@@ -6,13 +6,17 @@ import { basename, extname } from 'node:path';
 import { createClient, publicApiRequest } from '../client.js';
 import { CliError } from '../errors.js';
 import { bold, cyan, dim, green, printResult, printTable, yellow } from '../output.js';
+import { resolveMediaInput } from '../runHelpers.js';
 import { uploadLocalFile } from '../upload.js';
 
 /**
  * Drama Studio — `/v1/dramas` (backend routes/dramaPublicRoutes.ts): a script
  * (or an idea) becomes a series of short video episodes with one cast.
- * `create` starts the free analysis; then one job at a time — faces, cast,
- * plan, clips, final, edit, revise, auto — and `get` to follow it.
+ * `create` starts the free analysis (from a script, an idea or a template:
+ * `templates`, `template`, `looks` are the free catalogs); then one job at a
+ * time — faces, cast, plan, clips, final, edit, revise, auto, dub — and `get`
+ * to follow it. `clip add|clear|upload|remove` and `remove-episode` are free
+ * edits.
  *
  * Paid jobs are QUOTE, THEN CONFIRM: `run` without --yes or --max-credits
  * prints the price and starts nothing (a free job starts at once).
@@ -23,8 +27,15 @@ import { uploadLocalFile } from '../upload.js';
  * `publicApiRequest` (the pinned SDK has no Drama methods).
  */
 
-export const DRAMA_JOB_KINDS = ['faces', 'cast', 'plan', 'clips', 'final', 'edit', 'revise', 'auto'] as const;
+export const DRAMA_JOB_KINDS = ['faces', 'cast', 'plan', 'clips', 'final', 'edit', 'revise', 'auto', 'dub'] as const;
 export const DRAMA_EXPORT_KINDS = ['episode', 'season', 'pack'] as const;
+/** Video engines, the default first. */
+export const DRAMA_ENGINES = ['prime', 'pro', 'fast'] as const;
+export const DRAMA_FORMATS = ['series', 'film'] as const;
+
+const ENGINE_HELP = 'prime (default: 480p/720p/1080p made directly, 4–44 s clips with sound) | pro (480p drafts + 1080p/4K finals) | fast (cheaper, 480p/720p, no finals)';
+const QUALITY_HELP = 'prime: 480p (default) | 720p | 1080p; pro: also 4k (1080p and 4k are finished drafts); fast: 480p | 720p. Lowered to what the engine can make';
+const FORMAT_HELP = 'series (default: episodes follow the script\'s breaks) | film (the whole script as one continuous film, up to 240 s; for drama ads)';
 
 /** Script files read as text; anything else (PDF, DOCX, FDX) is uploaded and read by the server. */
 const TEXT_SCRIPT_EXTENSIONS = new Set(['', '.txt', '.text', '.md', '.markdown', '.fountain', '.spmd']);
@@ -89,8 +100,24 @@ interface DramaEpisodeView {
     id: string; index: number; title: string; seconds: number; status: string; error: string | null;
     lines: Array<{ speaker: string | null; text: string }>;
     current_take_id: string | null;
-    takes: Array<{ id: string; number: number; resolution: string; status: string; draft: boolean; url: string | null }>;
+    takes: Array<{
+      id: string; number: number; resolution: string; status: string; draft: boolean; url: string | null;
+      file_check?: { ok: boolean; problem: string | null }; safety_look?: { ok: boolean; note: string | null }; uploaded?: boolean;
+    }>;
   }>;
+  films?: Array<{ id: string; name: string; status: string; url: string | null; seconds: number; current: boolean; film_run_id: string | null }>;
+  dubs?: Array<{ id: string; language: string; status: string; url: string | null; subtitles: boolean; error: string | null; run_id: string | null }>;
+}
+
+interface DramaTemplateView {
+  object: 'drama_template';
+  id: string; category: string; title: string; logline: string; style: string; aspect_ratio: string; format: string;
+  seconds: number; product_placement: boolean; preview_url: string | null; poster_url: string | null; brief?: string;
+}
+
+interface DramaLookView {
+  object: 'drama_look';
+  id: string; label: string; blurb: string; family: string; preview_url: string | null;
 }
 
 const dramaPath = (id: string, suffix = '') => `/dramas/${encodeURIComponent(id)}${suffix}`;
@@ -98,8 +125,9 @@ const list = (raw: string | undefined): string[] | undefined => {
   const items = (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   return items.length ? items : undefined;
 };
-/** "2" → 2 (an episode number); anything else stays an id. */
+/** "2" → 2 (an episode or clip number); anything else stays an id. */
 const episodeRef = (raw: string): string | number => (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw.trim());
+const clipRef = episodeRef;
 
 function num(raw: string | undefined, what: string): number | undefined {
   if (raw === undefined) return undefined;
@@ -127,8 +155,8 @@ export async function readJsonObject(raw: string, what: string): Promise<Record<
 export interface DramaJobFlags {
   episode?: string; episodes?: string; cast?: string; looks?: string; clips?: string; redo?: boolean;
   quality?: string; resolution?: string; instruction?: string;
-  tighten?: boolean; nameCards?: boolean; subtitles?: boolean; music?: boolean;
-  targetCast?: string; targetLook?: string; targetClip?: string;
+  tighten?: boolean; nameCards?: boolean; subtitles?: boolean; music?: boolean; cleanSound?: boolean;
+  targetCast?: string; targetLook?: string; targetClip?: string; language?: string;
 }
 
 /**
@@ -155,11 +183,18 @@ export function jobFromFlags(kind: string, opts: DramaJobFlags): Record<string, 
   if (opts.quality) job.quality = opts.quality.toLowerCase();
   if (opts.resolution) job.resolution = opts.resolution.toLowerCase();
   if (opts.instruction) job.instruction = opts.instruction;
+  if (k === 'dub') {
+    // A dub names its language; --subtitles burns them in, in that language.
+    if (opts.language?.trim()) job.language = opts.language.trim();
+    if (opts.subtitles === true) job.subtitles = true;
+    return job;
+  }
   const options: Record<string, boolean> = {};
   if (opts.tighten !== undefined) options.tighten = opts.tighten;
   if (opts.nameCards !== undefined) options.name_cards = opts.nameCards;
   if (opts.subtitles !== undefined) options.subtitles = opts.subtitles;
   if (opts.music !== undefined) options.music = opts.music;
+  if (opts.cleanSound !== undefined) options.clean_sound = opts.cleanSound;
   if (Object.keys(options).length) job.options = options;
   if (k === 'revise') {
     if (opts.targetClip) {
@@ -185,7 +220,7 @@ export function jobCommand(dramaId: string, job: Record<string, unknown>, verb: 
   if (job.quality) parts.push('--quality', shellArg(job.quality));
   if (job.resolution) parts.push('--resolution', shellArg(job.resolution));
   const options = (job.options ?? {}) as Record<string, boolean>;
-  for (const [wire, flag] of [['tighten', 'tighten'], ['name_cards', 'name-cards'], ['subtitles', 'subtitles'], ['music', 'music']] as const) {
+  for (const [wire, flag] of [['tighten', 'tighten'], ['name_cards', 'name-cards'], ['subtitles', 'subtitles'], ['music', 'music'], ['clean_sound', 'clean-sound']] as const) {
     if (options[wire] === true) parts.push(`--${flag}`);
     else if (options[wire] === false) parts.push(`--no-${flag}`);
   }
@@ -194,6 +229,8 @@ export function jobCommand(dramaId: string, job: Record<string, unknown>, verb: 
   if (target.look_id) parts.push('--target-look', shellArg(target.look_id));
   if (target.clip_id) parts.push('--episode', shellArg(target.episode_id), '--target-clip', shellArg(target.clip_id));
   if (job.instruction) parts.push('--instruction', shellArg(job.instruction));
+  if (job.language) parts.push('--language', shellArg(job.language));
+  if (job.subtitles === true) parts.push('--subtitles');
   return parts.join(' ');
 }
 
@@ -210,7 +247,29 @@ export function stepCommand(dramaId: string, step: DramaStep): string | null {
   return null;
 }
 
-export interface DramaUpdateFlags {
+/** Series format, drama-ad product and template: flat keys, the same on create and in settings. */
+export interface DramaAdFlags {
+  format?: string; productImage?: string; productName?: string; productNotes?: string; template?: string;
+}
+
+function adFields(opts: DramaAdFlags): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (opts.format) out.format = opts.format.trim().toLowerCase();
+  if (opts.productImage) out.product_image_url = opts.productImage;
+  if (opts.productName) out.product_name = opts.productName;
+  if (opts.productNotes) out.product_notes = opts.productNotes;
+  if (opts.template) out.template_id = opts.template;
+  return out;
+}
+
+/** --product-image: an https URL as-is; a local file (or a run id) becomes its uploaded URL. */
+async function withProductImage<T extends DramaAdFlags>(opts: T): Promise<T> {
+  const raw = opts.productImage?.trim();
+  if (!raw || /^https?:\/\//i.test(raw)) return opts;
+  return { ...opts, productImage: (await resolveMediaInput(await createClient(), raw)).url };
+}
+
+export interface DramaUpdateFlags extends DramaAdFlags {
   title?: string; style?: string; aspect?: string; engine?: string; quality?: string; glam?: string; ifRefused?: string;
   language?: string; episodeSeconds?: string; chooseFace?: string; useTake?: string; useEdit?: string;
 }
@@ -229,6 +288,7 @@ export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unkn
   if (opts.language) settings.language = opts.language;
   const seconds = num(opts.episodeSeconds, '--episode-seconds');
   if (seconds !== undefined) settings.episode_seconds = seconds;
+  Object.assign(settings, adFields(opts));
   if (Object.keys(settings).length) body.settings = settings;
   if (opts.chooseFace) {
     const at = opts.chooseFace.indexOf('=');
@@ -248,7 +308,7 @@ export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unkn
   return body;
 }
 
-export interface DramaCreateFlags {
+export interface DramaCreateFlags extends DramaAdFlags {
   idea?: string; scriptUrl?: string; title?: string; style?: string; aspect?: string; engine?: string; quality?: string;
   language?: string; episodes?: string; episodeSeconds?: string;
 }
@@ -265,7 +325,7 @@ export function createSettingsFromFlags(opts: DramaCreateFlags): Record<string, 
   if (opts.episodes !== undefined) body.episode_count = opts.episodes.trim().toLowerCase() === 'auto' ? 'auto' : num(opts.episodes, '--episodes');
   const seconds = num(opts.episodeSeconds, '--episode-seconds');
   if (seconds !== undefined) body.episode_seconds = seconds;
-  return body;
+  return { ...body, ...adFields(opts) };
 }
 
 function printQuote(q: DramaQuoteView): void {
@@ -370,15 +430,17 @@ const jobOptions = (cmd: Command) => cmd
   .option('--clips <ids>', 'Only these clip ids, comma-separated (clips, final)')
   .option('--redo', 'Redo units that are already done (cast, plan, clips; a reshoot bills again)')
   .option('--quality <q>', 'clips: 480p | 720p | 1080p | 4k instead of the drama\'s setting')
-  .option('--resolution <r>', 'final: 1080p (default) | 4k')
+  .option('--resolution <r>', 'final (pro engine): 1080p (default) | 4k')
   .option('--tighten', 'edit: trim dead air').option('--no-tighten', 'edit: keep the full clips')
   .option('--name-cards', 'edit: name cards').option('--no-name-cards', 'edit: no name cards')
   .option('--subtitles', 'edit: burned-in subtitles').option('--no-subtitles', 'edit: no subtitles')
   .option('--music', 'edit: an instrumental score (billed)').option('--no-music', 'edit: no score')
+  .option('--clean-sound', 'edit: remove each clip\'s built-in music, keep the voices').option('--no-clean-sound', 'edit: keep each clip\'s own sound')
   .option('--instruction <text>', 'edit: a change in words; revise: what to change (required)')
   .option('--target-cast <castId>', 'revise: the cast item to redraw')
   .option('--target-look <lookId>', 'revise: with --target-cast, the look to redraw (default: the face)')
   .option('--target-clip <clipId>', 'revise: the clip to rewrite and reshoot (with --episode)')
+  .option('--language <code>', 'dub: the language to dub into (en, es, ja, … or a name such as Spanish); --subtitles burns them in')
   .option('--job <json>', 'The whole job as JSON (inline or a .json file); replaces the flags above');
 
 async function jobFrom(kind: string, opts: DramaJobFlags & { job?: string }): Promise<Record<string, unknown>> {
@@ -387,6 +449,47 @@ async function jobFrom(kind: string, opts: DramaJobFlags & { job?: string }): Pr
     return { ...job, kind: typeof job.kind === 'string' ? job.kind : kind };
   }
   return jobFromFlags(kind, opts);
+}
+
+interface StartJobFlags { yes?: boolean; maxCredits?: string; key?: string; wait?: boolean; timeout?: string; quote?: boolean }
+
+/**
+ * Quote, then start. Without --yes or --max-credits a paid job prints its
+ * price and starts nothing (a free one starts at once); --quote only prices it.
+ */
+async function startJob(dramaId: string, job: Record<string, unknown>, opts: StartJobFlags, pollMs: number): Promise<void> {
+  let maxCredits = num(opts.maxCredits, '--max-credits');
+  if (maxCredits === undefined || opts.quote) {
+    const q = await publicApiRequest<DramaQuoteView>('POST', dramaPath(dramaId, '/estimate'), { body: { job } });
+    if (opts.quote || (q.total > 0 && !opts.yes)) {
+      printResult({ status: 'quote', quote: q }, () => {
+        printQuote(q);
+        process.stdout.write(`${yellow('Nothing started.')} Re-run with --yes (or --max-credits ${q.total}) to start: ${jobCommand(dramaId, job)} --yes\n`);
+      });
+      return;
+    }
+    // Capped at the price just quoted: a price that moved in between refuses instead of spending more.
+    maxCredits = q.total;
+  }
+  const d = await publicApiRequest<DramaView>('POST', dramaPath(dramaId, '/jobs'), {
+    body: { job, max_credits: maxCredits },
+    idempotencyKey: opts.key || randomUUID(),
+  });
+  await finish(d, opts, pollMs, d.replayed ? `Already started under this key — ${bold(d.id)}` : `Started ${bold(String(job.kind))} on ${bold(d.id)}`);
+}
+
+/** PATCH one free edit and print the drama. */
+async function patchDrama(dramaId: string, body: Record<string, unknown>, headline: string): Promise<void> {
+  const d = await publicApiRequest<DramaView>('PATCH', dramaPath(dramaId), { body });
+  printResult(d, () => {
+    process.stdout.write(`${green('✓')} ${headline}\n`);
+    printDrama(d);
+  });
+}
+
+/** Removals cannot be undone: they need --yes. */
+function requireYes(opts: { yes?: boolean }, what: string): void {
+  if (!opts.yes) throw new CliError(`${what} cannot be undone. Re-run with --yes to confirm.`, 'confirmation_required');
 }
 
 async function readScript(path: string): Promise<Record<string, unknown>> {
@@ -409,17 +512,22 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .description('Drama Studio: turn a script into a series of short video episodes with one cast');
 
   drama.command('create [scriptFile]')
-    .description('Start a drama from a script file (TXT, MD, Fountain, PDF, DOCX, FDX) or --idea. Free: starts the analysis')
+    .description('Start a drama from a script file (TXT, MD, Fountain, PDF, DOCX, FDX), --idea or --template. Free: starts the analysis')
     .option('-i, --idea <text>', 'A few lines describing the story (the script is written for you)')
     .option('--script-url <url>', 'An https URL of a script file instead of a local file')
     .option('-t, --title <title>', 'Series title (default: the one the analysis finds)')
-    .option('-s, --style <style>', 'cinematic (default), k-drama, rom-com, coming-of-age, retro-90s, dark-academia, neo-noir, telenovela, anime, cel-2d, storybook-2d, toon-3d, painterly-3d, cgi, clay — or free text')
+    .option('-s, --style <style>', 'A look id (default cinematic; `genfire drama looks` lists them) or free text')
     .option('-a, --aspect <ratio>', '9:16 (default), 16:9, 1:1, 4:3, 3:4, 21:9')
-    .option('-e, --engine <engine>', 'pro (default: drafts + 1080p/4K finals) | fast (cheaper, 480p/720p)')
-    .option('-q, --quality <q>', '480p (default draft) | 720p | 1080p | 4k')
+    .option('-e, --engine <engine>', ENGINE_HELP)
+    .option('-q, --quality <q>', QUALITY_HELP)
+    .option('--format <format>', FORMAT_HELP)
+    .option('--product-image <url>', 'Drama ads: the product photo (https URL or a local file), used exactly as given')
+    .option('--product-name <name>', 'Drama ads: the product\'s name')
+    .option('--product-notes <text>', 'Drama ads: what the story should show about the product')
+    .option('--template <id>', 'Start from a ready story (genfire drama templates): no script or idea needed')
     .option('--language <code>', 'Spoken language (en, es, ja, …) or auto (default)')
     .option('--episodes <n>', 'Episode count, 1–30, or auto (default)')
-    .option('--episode-seconds <n>', 'Target seconds per episode (default 60)')
+    .option('--episode-seconds <n>', 'Target seconds per episode (default 60; a film may run to 240)')
     .option('--key <key>', 'Idempotency key (a retry with the same key returns the same drama)')
     .option('-w, --wait', 'Wait for the analysis to finish')
     .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 1800)')
@@ -428,10 +536,10 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
         ? await readScript(scriptFile)
         : opts.scriptUrl ? { script_url: opts.scriptUrl } : {};
       if (opts.idea) source.idea = opts.idea;
-      if (!Object.keys(source).length) {
-        throw new CliError('Give a script file, --script-url <url>, or --idea "<a few lines about the story>".', 'missing_source');
+      if (!Object.keys(source).length && !opts.template) {
+        throw new CliError('Give a script file, --script-url <url>, --idea "<a few lines about the story>", or --template <id>.', 'missing_source');
       }
-      const body = { ...source, ...createSettingsFromFlags(opts) };
+      const body = { ...source, ...createSettingsFromFlags(await withProductImage(opts)) };
       const d = await publicApiRequest<DramaView>('POST', '/dramas', { body, idempotencyKey: opts.key || randomUUID() });
       await finish(d, opts, pollMs, `Created ${bold(d.id)} — analysing the script (free)`);
     });
@@ -478,6 +586,19 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
             lines: c.lines.length, takes: c.takes.length, take: take ? `${take.resolution}${take.draft ? ' draft' : ''}` : '', url: take?.url ?? '',
           };
         }), ['#', 'id', 'title', 'seconds', 'status', 'lines', 'takes', 'take', 'url']);
+        for (const c of ep.clips) {
+          const take = c.takes.find((t) => t.id === c.current_take_id);
+          if (take?.file_check && !take.file_check.ok) process.stdout.write(`${yellow(`Clip ${c.index}:`)} ${take.file_check.problem ?? 'the file did not match'} ${dim('(left out of the film)')}\n`);
+          if (take?.safety_look && !take.safety_look.ok) process.stdout.write(`${yellow(`Clip ${c.index}:`)} ${take.safety_look.note ?? 'held back by the safety look'}\n`);
+        }
+        if (ep.films?.length) {
+          process.stdout.write(`\n${bold('Films')}\n`);
+          for (const f of ep.films) process.stdout.write(`  ${f.current ? green('▶') : ' '} ${f.name} ${dim(`${f.id} · ${f.status} · ${f.seconds} s`)}${f.url ? `  ${cyan(f.url)}` : ''}\n`);
+        }
+        if (ep.dubs?.length) {
+          process.stdout.write(`\n${bold('Dubs')}\n`);
+          for (const d of ep.dubs) process.stdout.write(`  ${d.language} ${dim(`${d.status}${d.subtitles ? ' · subtitles' : ''}`)}${d.url ? `  ${cyan(d.url)}` : ''}${d.error ? `  ${yellow(d.error)}` : ''}\n`);
+        }
       });
     });
 
@@ -502,26 +623,23 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('--key <key>', 'Idempotency key (a retry with the same key replays instead of starting twice)')
     .option('-w, --wait', 'Wait for the job to finish')
     .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 1800)')
-    .action(async (dramaId: string, kind: string, opts: DramaJobFlags & { job?: string; yes?: boolean; maxCredits?: string; key?: string; wait?: boolean; timeout?: string }) => {
-      const job = await jobFrom(kind, opts);
-      let maxCredits = num(opts.maxCredits, '--max-credits');
-      if (maxCredits === undefined) {
-        const q = await publicApiRequest<DramaQuoteView>('POST', dramaPath(dramaId, '/estimate'), { body: { job } });
-        if (q.total > 0 && !opts.yes) {
-          printResult({ status: 'quote', quote: q }, () => {
-            printQuote(q);
-            process.stdout.write(`${yellow('Nothing started.')} Re-run with --yes (or --max-credits ${q.total}) to start: ${jobCommand(dramaId, job)} --yes\n`);
-          });
-          return;
-        }
-        // Capped at the price just quoted: a price that moved in between refuses instead of spending more.
-        maxCredits = q.total;
-      }
-      const d = await publicApiRequest<DramaView>('POST', dramaPath(dramaId, '/jobs'), {
-        body: { job, max_credits: maxCredits },
-        idempotencyKey: opts.key || randomUUID(),
-      });
-      await finish(d, opts, pollMs, d.replayed ? `Already started under this key — ${bold(d.id)}` : `Started ${bold(String(job.kind))} on ${bold(d.id)}`);
+    .action(async (dramaId: string, kind: string, opts: DramaJobFlags & { job?: string } & StartJobFlags) => {
+      await startJob(dramaId, await jobFrom(kind, opts), opts, pollMs);
+    });
+
+  drama.command('dub <dramaId> <episode>')
+    .description('Dub an episode\'s current film into another language: new voices, the same picture (paid: quotes first)')
+    .requiredOption('-l, --language <code>', 'The language to dub into: en, es, pt, fr, de, it, nl, pl, tr, ru, uk, kk, ar, hi, id, vi, th, ja, ko, zh (or a name)')
+    .option('--subtitles', 'Burn in subtitles in that language')
+    .option('--quote', 'Only price it: start nothing')
+    .option('-y, --yes', 'Accept the quoted price and start')
+    .option('--max-credits <n>', 'Start only if the dub costs at most this (the API quotes it)')
+    .option('--key <key>', 'Idempotency key (a retry with the same key replays instead of starting twice)')
+    .option('-w, --wait', 'Wait for the dub to finish')
+    .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 1800)')
+    .action(async (dramaId: string, episode: string, opts: { language: string; subtitles?: boolean } & StartJobFlags) => {
+      const job = jobFromFlags('dub', { episode, language: opts.language, subtitles: opts.subtitles });
+      await startJob(dramaId, job, opts, pollMs);
     });
 
   drama.command('update <dramaId>')
@@ -529,8 +647,13 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('-t, --title <title>', 'Rename the series')
     .option('-s, --style <style>', 'A style id or free text')
     .option('-a, --aspect <ratio>', 'Aspect ratio')
-    .option('-e, --engine <engine>', 'pro | fast')
-    .option('-q, --quality <q>', '480p | 720p | 1080p | 4k')
+    .option('-e, --engine <engine>', 'prime | pro | fast')
+    .option('-q, --quality <q>', QUALITY_HELP)
+    .option('--format <format>', 'series | film')
+    .option('--product-image <url>', 'Drama ads: the product photo (https URL or a local file)')
+    .option('--product-name <name>', 'Drama ads: the product\'s name')
+    .option('--product-notes <text>', 'Drama ads: what the story should show about the product')
+    .option('--template <id>', 'The drama template the series starts from')
     .option('--glam <level>', 'natural | polished | glam')
     .option('--if-refused <rule>', 'When a clip is refused by a content check: rewrite | retry | skip')
     .option('--language <code>', 'Spoken language code or auto')
@@ -540,13 +663,70 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('--use-edit <episode:edit>', 'The edit an episode plays and exports')
     .option('--patch <json>', 'More keys as JSON (inline or a .json file): cast, add_look, clip, settings…')
     .action(async (dramaId: string, opts: DramaUpdateFlags & { patch?: string }) => {
-      const body = { ...(opts.patch ? await readJsonObject(opts.patch, '--patch') : {}), ...updateBodyFromFlags(opts) };
+      const body = { ...(opts.patch ? await readJsonObject(opts.patch, '--patch') : {}), ...updateBodyFromFlags(await withProductImage(opts)) };
       if (!Object.keys(body).length) throw new CliError('Nothing to change: pass a flag (see --help) or --patch <json>.', 'nothing_to_change');
       const d = await publicApiRequest<DramaView>('PATCH', dramaPath(dramaId), { body });
       printResult(d, () => {
         process.stdout.write(`${green('✓')} Updated ${bold(d.id)}\n`);
         printDrama(d);
       });
+    });
+
+  const clip = drama.command('clip').description('Free clip edits: add a clip by hand, clear its takes, put in your own video, or remove it');
+
+  clip.command('add <dramaId> <episode>')
+    .description('Add a clip by hand (shoot it with `genfire drama run <id> clips --episode <n>`)')
+    .requiredOption('-p, --prompt <text>', 'What happens, in one or two plain sentences')
+    .option('--after <clip>', 'The clip it goes after: its id or number (default: at the end)')
+    .option('-t, --title <title>', 'Short title')
+    .option('--seconds <n>', 'Length (prime: 4–44; pro and fast: 5–30)')
+    .option('--location <castId>', 'The location\'s cast id')
+    .option('--cast <ids>', 'Cast ids in the clip, comma-separated')
+    .action(async (dramaId: string, episode: string, opts: { prompt: string; after?: string; title?: string; seconds?: string; location?: string; cast?: string }) => {
+      const seconds = num(opts.seconds, '--seconds');
+      const castIds = list(opts.cast);
+      const body = {
+        add_clip: {
+          episode_id: episodeRef(episode),
+          prompt: opts.prompt,
+          ...(opts.after ? { after_clip_id: clipRef(opts.after) } : {}),
+          ...(opts.title ? { title: opts.title } : {}),
+          ...(seconds !== undefined ? { seconds } : {}),
+          ...(opts.location ? { location_id: opts.location } : {}),
+          ...(castIds ? { cast_ids: castIds } : {}),
+        },
+      };
+      await patchDrama(dramaId, body, `Added a clip to episode ${episode}`);
+    });
+
+  clip.command('clear <dramaId> <episode> <clip>')
+    .description('Drop a clip\'s takes so the next clips job shoots it again (the clip and its text stay)')
+    .action(async (dramaId: string, episode: string, clipArg: string) => {
+      await patchDrama(dramaId, { clear_clip: { episode_id: episodeRef(episode), clip_id: clipRef(clipArg) } }, `Cleared clip ${clipArg}`);
+    });
+
+  clip.command('upload <dramaId> <episode> <clip> <video>')
+    .description('Use your own video as a clip\'s take (an https URL, a local file or a run id; never billed)')
+    .action(async (dramaId: string, episode: string, clipArg: string, video: string) => {
+      const raw = video.trim();
+      const url = /^https:\/\//i.test(raw) ? raw : (await resolveMediaInput(await createClient(), raw)).url;
+      await patchDrama(dramaId, { upload_take: { episode_id: episodeRef(episode), clip_id: clipRef(clipArg), video_url: url } }, `Uploaded a take for clip ${clipArg}`);
+    });
+
+  clip.command('remove <dramaId> <episode> <clip>')
+    .description('Delete a clip (cannot be undone; needs --yes)')
+    .option('-y, --yes', 'Confirm the removal')
+    .action(async (dramaId: string, episode: string, clipArg: string, opts: { yes?: boolean }) => {
+      requireYes(opts, 'Removing a clip');
+      await patchDrama(dramaId, { remove_clip: { episode_id: episodeRef(episode), clip_id: clipRef(clipArg) } }, `Removed clip ${clipArg}`);
+    });
+
+  drama.command('remove-episode <dramaId> <episode>')
+    .description('Delete an episode with its clips and films (cannot be undone; needs --yes)')
+    .option('-y, --yes', 'Confirm the removal')
+    .action(async (dramaId: string, episode: string, opts: { yes?: boolean }) => {
+      requireYes(opts, 'Removing an episode');
+      await patchDrama(dramaId, { remove_episode: { episode_id: episodeRef(episode) } }, `Removed episode ${episode}`);
     });
 
   drama.command('stop <dramaId>')
@@ -571,5 +751,46 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
       const body = { kind, ...(opts.episode ? { episode_id: episodeRef(opts.episode) } : {}) };
       const out = await publicApiRequest<{ object: 'drama_export'; kind: string; url: string; file_name: string; bytes: number }>('POST', dramaPath(dramaId, '/export'), { body });
       printResult(out, () => process.stdout.write(`${bold(out.file_name)} ${dim('→')} ${cyan(out.url)}\n`));
+    });
+
+  drama.command('templates')
+    .description('Ready stories to start a drama from (free)')
+    .option('-c, --category <category>', 'micro-drama, cartoon, claymation, cinematic, talking-object, inside-the-body, doll, crochet, singing')
+    .action(async (opts: { category?: string }) => {
+      const category = opts.category?.trim().toLowerCase();
+      const rows = await publicApiRequest<{ object: 'list'; data: DramaTemplateView[] }>('GET', category ? `/dramas/templates?category=${encodeURIComponent(category)}` : '/dramas/templates');
+      printResult(rows, () => {
+        if (!rows.data.length) {
+          process.stdout.write(`${dim('No templates here yet.')}\n`);
+          return;
+        }
+        printTable(rows.data.map((t) => ({
+          id: t.id, category: t.category, title: t.title, style: t.style, aspect: t.aspect_ratio, format: t.format,
+          seconds: t.seconds, ad: t.product_placement ? 'yes' : '',
+        })), ['id', 'category', 'title', 'style', 'aspect', 'format', 'seconds', 'ad']);
+        process.stdout.write(`${dim('Start one: genfire drama create --template <id> (an ad template also takes --product-image/--product-name)')}\n`);
+      });
+    });
+
+  drama.command('template <templateId>')
+    .description('Show one template with the story it is written from (free)')
+    .action(async (templateId: string) => {
+      const t = await publicApiRequest<DramaTemplateView>('GET', `/dramas/templates/${encodeURIComponent(templateId.trim())}`);
+      printResult(t, () => {
+        process.stdout.write(`${bold(t.title)}  ${dim(t.id)}  ${dim(`${t.category} · ${t.style} · ${t.aspect_ratio} · ${t.format} · ${t.seconds} s${t.product_placement ? ' · drama ad' : ''}`)}\n`);
+        if (t.logline) process.stdout.write(`${t.logline}\n`);
+        if (t.brief) process.stdout.write(`\n${t.brief}\n`);
+        if (t.preview_url) process.stdout.write(`${dim('Preview:')} ${cyan(t.preview_url)}\n`);
+        process.stdout.write(`\n${dim(`Start it: genfire drama create --template ${shellArg(t.id)}`)}\n`);
+      });
+    });
+
+  drama.command('looks')
+    .description('The looks a drama can be made in: pass an id as --style (free)')
+    .action(async () => {
+      const rows = await publicApiRequest<{ object: 'list'; data: DramaLookView[] }>('GET', '/dramas/looks');
+      printResult(rows, () => {
+        printTable(rows.data.map((l) => ({ id: l.id, label: l.label, family: l.family, look: l.blurb })), ['id', 'label', 'family', 'look']);
+      });
     });
 }

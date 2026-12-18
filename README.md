@@ -35,16 +35,20 @@ genfire models list         # see available models
 genfire generate image "a neon-lit alley at dusk" -o alley.png
 ```
 
-## Use with Claude Code
+## Use with coding agents (Claude Code, Codex, Cursor, VS Code, Gemini CLI, Windsurf)
 
-After installing the CLI, install the Genfire Skills bundle inside Claude Code:
+One command sets Genfire up in every coding agent on this machine — the Genfire MCP server in each host's own config, plus the Genfire skills:
 
+```bash
+genfire auth login        # once; the agent setup reuses this key (skip it to sign in per host with OAuth)
+genfire agent setup       # MCP server + skills in every host found; safe to re-run
+genfire agent setup --dry-run              # show what would change, write nothing
+genfire agent setup --client codex,cursor  # only these hosts (set up even if not detected)
 ```
-/plugin marketplace add genfireai/skills
-/plugin install genfire@genfire
-```
 
-Then ask Claude in plain English — *"generate a hero image of a neon-lit alley"*, *"run the hook_pack workflow with these inputs"*, *"what's my credit balance?"* — and Claude runs the right `genfire` command for you. See [genfireai/skills](https://github.com/genfireai/skills) for what's bundled.
+Claude Code gets the [genfireai/skills](https://github.com/genfireai/skills) plugin (`claude plugin install`); Codex, Cursor, VS Code (Copilot), Gemini CLI and Windsurf get the same skills through `npx skills add genfireai/skills`. In claude.ai or Claude Desktop, add the connector instead: Settings → Connectors → Add custom connector → `https://mcp.genfire.ai/mcp` (`genfire mcp url` prints a one-click link).
+
+Then ask in plain English — *"generate a hero image of a neon-lit alley"*, *"run the hook_pack workflow with these inputs"*, *"what's my credit balance?"* Agents read [INSTALL_FOR_AGENTS.md](https://github.com/genfireai/skills/blob/main/INSTALL_FOR_AGENTS.md) to do this themselves.
 
 ## Interactive shell
 
@@ -94,15 +98,18 @@ genfire auth logout
 
 ### MCP setup
 
-After logging in, one command configures the Genfire MCP server in your AI client — no manual key pasting:
+One command adds the Genfire MCP server to every AI host it finds — Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI and Windsurf — each in its own config format:
 
 ```bash
-genfire mcp setup                         # Claude Code (default)
-genfire mcp setup --client claude-desktop
-genfire mcp setup --client cursor
+genfire mcp setup                          # every host found; uses your stored key, or OAuth if you are not logged in
+genfire mcp setup --client cursor,codex    # only these (also when not detected)
+genfire mcp setup --oauth                  # write no key: each host signs in with OAuth on first use
+genfire mcp setup --endpoint lite          # mcp (default) | claude | lite
+genfire mcp setup --dry-run                # print the plan, write nothing
+genfire mcp remove                         # take the Genfire entry out again
 ```
 
-This reads the key from your keychain and writes the correct MCP config. Restart your client, then run `/mcp` (Claude Code) or check MCP settings to confirm the Genfire tools are connected (150+ in the default profile; the `/lite` profile exposes a trimmed set).
+It is idempotent (a second run changes nothing), keeps every other server and setting in each file, backs the original up once to `<file>.bak-genfire`, and leaves a file it cannot edit safely (JSON with comments, an inline Codex table) untouched while printing the entry to paste. Keys are masked in everything it prints. Restart the host afterwards; `genfire credits --json` (or asking the agent for your Genfire credit balance) is a free check that it works.
 
 ## Commands
 
@@ -128,7 +135,7 @@ genfire generate upload  <path>   # raw upload, prints the asset URL
 
 By default every generate command waits for the run and downloads the result. Pass `--no-wait` to submit and exit, or `--no-download` to print URLs without saving files.
 
-**Retrying safely.** Pass `--idempotency-key <key>` and reuse it when you retry a command that timed out or lost its connection: the same key with the same flags returns the run already started instead of billing a second one. With `--json`, a run that ends `failed` still prints its JSON and exits 1.
+**Retrying safely.** Pass `--idempotency-key <key>` and reuse it when you retry a command that timed out or lost its connection: the same key with the same flags returns the run already started instead of billing a second one. With `--json`, a run that ends `failed` still prints its JSON and exits non-zero (5 for a policy refusal, 4 for credits, 7 if it was deleted, else 1 — see [For agents and scripts](#for-agents-and-scripts)).
 
 **Chaining shots.** A completed video carries `last_frame_url` (when available): a still of its final frame at the video's resolution. `generate video` prints it (`Last frame: …`) and downloads only the video; add `--save-last-frame` to save the still beside it (`shot.mp4` → `shot.last-frame.jpg`). Pass it as `--image` on the next `generate video` to continue from exactly where the clip ends. `genfire runs get <id>` shows it too.
 
@@ -275,7 +282,7 @@ Recurring "Stories" that auto-generate on a schedule:
 
 ```bash
 genfire faceless-reels subscriptions list
-genfire faceless-reels subscriptions create [options]
+genfire faceless-reels subscriptions create [options]   # starts paused; add --enabled to post right away
 genfire faceless-reels subscriptions update  <id> [options]
 genfire faceless-reels subscriptions run-now <id>
 genfire faceless-reels subscriptions delete  <id>
@@ -318,6 +325,7 @@ genfire elements delete <elementId>
 
 ```bash
 genfire voices list [--stock]      # --stock also lists built-in ElevenLabs voices
+genfire voices create sample.mp3 --rights --name "Narrator"   # BILLED. --rights: it is your voice, or you have the speaker's permission
 ```
 
 ### Apps and games
@@ -420,7 +428,7 @@ These work on every command:
 
 | Flag | Effect |
 |---|---|
-| `--json` | Print machine-readable JSON to stdout instead of pretty output |
+| `--json` | Print machine-readable JSON to stdout instead of pretty output; errors go to stderr as one JSON line (also: `GENFIRE_JSON=1`) |
 | `--no-color` | Disable ANSI color in pretty output |
 | `--no-wait` | (generation/workflow commands) Submit the run and exit immediately, instead of polling |
 | `--wait-timeout <duration>` | Maximum poll time, e.g. `30m`, `600s` |
@@ -443,6 +451,33 @@ runId=$(genfire runs list --status completed --capability video_generation --lim
 genfire runs output "$runId" -o ./latest.mp4
 open ./latest.mp4
 ```
+
+## For agents and scripts
+
+**Exit codes.** Every command exits with one of:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Generic failure: a run failed, the API or network errored, a rate limit |
+| 2 | Usage: unknown command or flag, missing argument, invalid input |
+| 3 | Auth: not signed in, key rejected, or missing scope |
+| 4 | Not enough credits |
+| 5 | Blocked: content-policy refusal, or a feature not enabled for the account |
+| 6 | Timed out waiting — the run may still finish: `genfire runs wait <id>`, never resubmit |
+| 7 | Not found (including a run that was deleted) |
+
+**JSON errors.** With `--json` (or `GENFIRE_JSON=1`) stdout carries only data, and an error is one line on stderr:
+
+```json
+{"error":{"code":"insufficient_credits","message":"…","suggestion":"genfire credits  (check the balance) …","exit_code":4,"status":402}}
+```
+
+`suggestion` is the command that recovers. A run id, HTTP status and request id ride along when there is one.
+
+**`genfire schema [command…]`** prints commands, arguments, flags, exit codes and the error shape as JSON — `genfire schema generate video` describes one command.
+
+**Non-interactive by default under agents.** When stdin/stdout is not a terminal, `CI` is set, or a coding agent is detected (`CLAUDECODE`, `CODEX_SANDBOX`, `CURSOR_AGENT`, `GEMINI_CLI`, `AI_AGENT`, `GENFIRE_AGENT_MODE=1`, …), the CLI never opens the interactive shell or prompts, and wait progress is one stderr line per 30 s.
 
 ## Configuration
 

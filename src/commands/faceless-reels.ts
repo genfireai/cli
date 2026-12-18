@@ -271,7 +271,7 @@ export function registerFacelessReelsCommand(program: Command): void {
 
   subs
     .command('create')
-    .description('Create a faceless channel (a recurring series; "subscription" is legacy naming)')
+    .description('Create a faceless channel (a recurring series; "subscription" is legacy naming). It starts paused unless you pass --enabled.')
     .option('--label <name>', 'A name for the Story')
     .option('-p, --preset <id>', 'Niche preset id')
     .option('-s, --style <id>', 'Visual style id')
@@ -293,14 +293,16 @@ export function registerFacelessReelsCommand(program: Command): void {
     .option('--avatar-url <url>', 'Square channel avatar image URL (https)')
     .option('--episode-aspect <ar>', "Episode default aspect ratio: 16:9 | 9:16")
     .option('--episode-motion <m>', 'Episode default motion: seamless | scenes | stills')
-    .option('--disabled', 'Create the schedule paused')
+    .option('--enabled', 'Start posting on schedule right away (new channels start PAUSED unless --enabled: a live channel is recurring spend)')
+    .option('--disabled', 'Create the schedule paused (the default; kept for scripts)')
     .action(async (opts: {
       label?: string; preset?: string; style?: string; captionPreset?: string; voiceId?: string;
       vibe?: string; animatedHook?: boolean; videoModel?: string; duration?: string; topicSource?: string; topicSeeds?: string; cadencePerDay?: string;
-      slots?: string; timezone?: string; disabled?: boolean;
+      slots?: string; timezone?: string; enabled?: boolean; disabled?: boolean;
       niche?: string; format?: string; tagline?: string; description?: string; avatarUrl?: string;
       episodeAspect?: string; episodeMotion?: string;
     }) => {
+      if (opts.enabled && opts.disabled) throw new CliError('Pass --enabled or --disabled, not both', 'invalid_flags');
       const client = await createClient();
       const sub = await client.createFacelessReelSubscription({
         label: opts.label,
@@ -326,7 +328,7 @@ export function registerFacelessReelsCommand(program: Command): void {
           aspect_ratio: opts.episodeAspect as ('16:9' | '9:16') | undefined,
           motion_style: opts.episodeMotion as ('seamless' | 'scenes' | 'stills') | undefined,
         } : undefined,
-        enabled: opts.disabled ? false : undefined
+        enabled: opts.enabled ? true : opts.disabled ? false : undefined
       });
       printResult(sub, () => {
         process.stdout.write(`${dim('Created subscription')} ${sub.id}\n`);

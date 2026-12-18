@@ -58,8 +58,14 @@ const CLI_DEFAULT_SCOPES = [
   'tasks:write',
   'agent:read',
   'agent:write',
+  'employees:read',
+  'employees:write',
+  'memory:read',
+  'memory:write',
   'shopify:read',
-  'shopify:write'
+  'shopify:write',
+  'edits:write',
+  'limits:write'
 ] as const;
 
 export interface LoginOptions {

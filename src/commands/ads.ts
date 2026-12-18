@@ -184,14 +184,14 @@ function registerAdRemixCommand(ads: Command): void {
       'Quotes by default (free, nothing billed); pass --run to launch. <source> is a video URL, local path, or a past video run_id'
     )
     .option('--change <what:description>', 'A words-only change (repeatable), e.g. --change "location: a rooftop at dusk" --change "language: Spanish"', collect, [] as string[])
-    .option('--change-image <what=urlOrPath>', 'A change shown with an image (repeatable), e.g. --change-image "outfit=./jacket.png" (creator faces are described, never sent with the footage)', collect, [] as string[])
+    .option('--change-image <what=urlOrPath>', 'A change shown with an image (repeatable), e.g. --change-image "outfit=./jacket.png" (a creator image is the new person\'s face — the result is that person)', collect, [] as string[])
     .option('--preset <name>', 'A named preset change (repeatable: look, location, time, weather, wardrobe, camera or language), e.g. --preset golden-hour --preset es', collect, [] as string[])
     .option('--direction <text>', 'Free-text direction appended to the single-variant remix')
-    .option('--variants-file <path>', 'JSON array of variants [{ id?, changes: [...], direction?, audio? }] — ONLY when you want several versions (cost = segments × variants)')
+    .option('--variants-file <path>', 'JSON array of variants [{ id?, changes: [...], direction?, audio? }] — ONLY when you want several versions (each is billed in full)')
     .option('--product-image <urlOrPath>', 'Pin the product on every call (stops it drifting) — URL, local path or image run_id')
-    .option('--audio <mode>', 'generated (default) | original | none | an https audio URL')
-    .option('-a, --aspect-ratio <ratio>', '9:16 (default) or 16:9 — match the source')
-    .option('-r, --resolution <res>', '360p | 720p (default here — the draft tier) | 1080p | 4k')
+    .option('--audio <mode>', 'generated | original | none | an https audio URL (omit: new sound for a creator or language change, the ad\'s own track otherwise)')
+    .option('-a, --aspect-ratio <ratio>', '9:16 (default) or 16:9 — informational, the edit keeps the source\'s frame')
+    .option('-r, --resolution <res>', 'Every remix renders a 720p draft — upscale the variant you keep for 1080p (genfire generate upscale-video)')
     .option('--no-cards', 'Skip the per-variant picker cards (portraits, flat lays) included in the quote')
     .option('--run', 'Launch the run (bills credits). Without it you get the plan and the quote only')
     .action(async (source: string, opts: {
@@ -201,8 +201,8 @@ function registerAdRemixCommand(ads: Command): void {
       if (opts.aspectRatio && !['9:16', '16:9'].includes(opts.aspectRatio)) {
         throw new CliError('--aspect-ratio must be 9:16 or 16:9', 'invalid_aspect_ratio');
       }
-      if (opts.resolution && !['360p', '720p', '1080p', '4k'].includes(opts.resolution)) {
-        throw new CliError('--resolution must be one of: 360p, 720p, 1080p, 4k', 'invalid_resolution');
+      if (opts.resolution && !['360p', '480p', '720p', '1080p', '4k'].includes(opts.resolution)) {
+        throw new CliError('--resolution must be one of: 360p, 480p, 720p, 1080p, 4k (every remix renders a 720p draft)', 'invalid_resolution');
       }
       const hasChanges = Boolean(opts.change?.length || opts.changeImage?.length || opts.preset?.length);
       if (hasChanges && opts.variantsFile) {

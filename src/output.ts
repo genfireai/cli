@@ -18,6 +18,23 @@ export function getGlobalFlags(): GlobalFlags {
   return globalFlags;
 }
 
+/** An env var set to a truthy value (anything but empty, 0 or false). */
+export function envFlag(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[name]?.trim().toLowerCase();
+  return Boolean(value) && value !== '0' && value !== 'false' && value !== 'no';
+}
+
+let commandPath = '';
+
+/** The running command's path below `genfire` (e.g. `runs wait`), for error suggestions. */
+export function setCommandPath(path: string): void {
+  commandPath = path;
+}
+
+export function getCommandPath(): string {
+  return commandPath;
+}
+
 function colorEnabled(): boolean {
   if (globalFlags.noColor) return false;
   if (process.env.NO_COLOR) return false;

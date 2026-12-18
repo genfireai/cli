@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { createClient, publicApiRequest } from '../client.js';
 import { CliError } from '../errors.js';
 import { bold, dim, green, printResult, red, yellow } from '../output.js';
-import { downloadOutputs, waitForRun } from '../runHelpers.js';
+import { downloadOutputs, runExitCode, waitForRun } from '../runHelpers.js';
 
 export const PRO_EXPORT_FORMATS = ['prores_422_hq', 'dnxhr_hq', 'wav', 'png_sequence', 'tiff_sequence', 'psd'] as const;
 export const INTERCHANGE_FORMATS = ['fcpxml', 'xmeml', 'otio', 'edl'] as const;
@@ -80,7 +80,8 @@ async function finishExport(run: RunLike, opts: { wait: boolean; output?: string
     for (const path of written) process.stderr.write(`${dim('Saved:')} ${path}\n`);
     if (output.note) process.stderr.write(`${yellow(String(output.note))}\n`);
   });
-  if (finished.status !== 'completed') process.exitCode = 1;
+  // Agent contract: a deleted export exits 7, a policy refusal 5, else 1.
+  if (finished.status !== 'completed') process.exitCode = runExitCode(finished as unknown as Parameters<typeof runExitCode>[0]);
 }
 
 function addWaitOptions(command: Command): Command {

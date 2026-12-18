@@ -24,7 +24,11 @@ test('without a run_id the API error line is unchanged, and the scope hint still
   const { lines } = formatError(err);
   assert.equal(lines[0], 'API error 403 (insufficient_scope): Missing scope videos:write.');
   assert.match(lines[1], /genfire auth login/);
-  assert.deepEqual(formatError(new CliError('nope', 'bad_flag', 2)), { lines: ['Error (bad_flag): nope'], exitCode: 2 });
+  // A usage error now ends with a `Try:` line naming the recovery command.
+  const usage = formatError(new CliError('nope', 'bad_flag', 2));
+  assert.equal(usage.exitCode, 2);
+  assert.equal(usage.lines[0], 'Error (bad_flag): nope');
+  assert.match(usage.lines[usage.lines.length - 1], /^Try: genfire /);
 });
 
 test('publicApiRequest carries the problem+json run_id onto its CliError', async () => {

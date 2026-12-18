@@ -68,13 +68,16 @@ export async function publicApiRequest<T>(
   }
 
   if (!response.ok) {
+    const problem: Record<string, unknown> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     throw new CliError(
       String(parsed?.detail || parsed?.title || text || `Request failed with ${response.status}`),
       String(parsed?.code || 'request_failed'),
-      1,
+      // Derived from the code and HTTP status (agent contract exit codes).
+      undefined,
       // A submit refused after its run was created names the run (422 + run_id).
       typeof parsed?.run_id === 'string' ? parsed.run_id : undefined,
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+      // The HTTP status rides along so the exit code can fall back on it.
+      typeof problem.status === 'number' ? problem : { ...problem, status: response.status }
     );
   }
 

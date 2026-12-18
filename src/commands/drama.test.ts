@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import {
+  DRAMA_ENGINES,
   DRAMA_JOB_KINDS,
+  createSettingsFromFlags,
   jobCommand,
   jobFromFlags,
   registerDramaCommand,
@@ -85,7 +87,11 @@ test('drama is hidden and has the full verb set', () => {
   const cmd = program.commands.find((c) => c.name() === 'drama')!;
   assert.ok(cmd);
   assert.equal((cmd as any)._hidden, true);
-  assert.deepEqual(cmd.commands.map((c) => c.name()), ['create', 'list', 'get', 'episode', 'estimate', 'run', 'update', 'stop', 'export']);
+  assert.deepEqual(cmd.commands.map((c) => c.name()), [
+    'create', 'list', 'get', 'episode', 'estimate', 'run', 'dub', 'update', 'clip', 'remove-episode', 'stop', 'export', 'templates', 'template', 'looks',
+  ]);
+  const clip = cmd.commands.find((c) => c.name() === 'clip')!;
+  assert.deepEqual(clip.commands.map((c) => c.name()), ['add', 'clear', 'upload', 'remove']);
 });
 
 test('create from a text script posts the script once, under an Idempotency-Key; --key wins', async () => {
@@ -109,6 +115,37 @@ test('create from a text script posts the script once, under an Idempotency-Key;
   const keyed = await runCli(['drama', 'create', '--idea', 'a keeper finds a letter', '--episodes', 'auto', '--key', 'k-1'], () => drama());
   assert.deepEqual(keyed.calls[0].body, { idea: 'a keeper finds a letter', episode_count: 'auto' });
   assert.equal(keyed.calls[0].headers['Idempotency-Key'], 'k-1');
+});
+
+test('create a drama ad: prime engine, film format, product and template go flat on the body', async () => {
+  assert.deepEqual([...DRAMA_ENGINES], ['prime', 'pro', 'fast']);
+  const { calls } = await runCli([
+    'drama', 'create', '--idea', 'a runner finds her old shoes', '--engine', 'prime', '--quality', '1080p', '--format', 'Film',
+    '--product-image', 'https://cdn.example.test/shoe.png', '--product-name', 'Stride 2', '--product-notes', 'show the sole flex',
+    '--template', 'tpl_ad_1', '--episode-seconds', '240',
+  ], () => drama());
+  assert.equal(calls.length, 1, 'an https product image is sent as-is: no upload');
+  assert.deepEqual(calls[0].body, {
+    idea: 'a runner finds her old shoes', engine: 'prime', quality: '1080p', episode_seconds: 240, format: 'film',
+    product_image_url: 'https://cdn.example.test/shoe.png', product_name: 'Stride 2', product_notes: 'show the sole flex',
+    template_id: 'tpl_ad_1',
+  });
+  assert.deepEqual(createSettingsFromFlags({}), {}, 'no flags, no settings: the server picks its defaults (prime, series)');
+});
+
+test('create with a local product photo uploads it first and sends its URL', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drama-cli-'));
+  const file = join(dir, 'shoe.png');
+  writeFileSync(file, 'fake png');
+  const { calls } = await runCli(['drama', 'create', '--idea', 'x', '--format', 'film', '--product-image', file], (c) => {
+    if (c.url.endsWith('/uploads')) {
+      return { object: 'upload', upload_url: 'https://storage.example.test/put', asset_url: 'https://cdn.example.test/shoe.png', content_type: 'image/png', expires_in_seconds: 900 };
+    }
+    if (c.method === 'PUT') return {};
+    return drama();
+  });
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [`POST ${BASE}/uploads`, 'PUT https://storage.example.test/put', `POST ${BASE}/dramas`]);
+  assert.deepEqual(calls[2].body, { idea: 'x', format: 'film', product_image_url: 'https://cdn.example.test/shoe.png' });
 });
 
 test('create from a PDF uploads it first and sends its URL', async () => {
@@ -206,6 +243,11 @@ test('update PATCHes the flags merged over --patch; nothing to change refuses', 
     use_edit: { episode_id: 'ep_1', edit_id: 'ed_0' },
   });
   await assert.rejects(runCli(['drama', 'update', 'drm_1'], () => drama()), (e: any) => e.code === 'nothing_to_change');
+  assert.deepEqual(
+    updateBodyFromFlags({ engine: 'prime', format: 'film', productImage: 'https://cdn.example.test/shoe.png', productName: 'Stride 2', productNotes: 'n', template: 'tpl_1' }),
+    { settings: { engine: 'prime', format: 'film', product_image_url: 'https://cdn.example.test/shoe.png', product_name: 'Stride 2', product_notes: 'n', template_id: 'tpl_1' } },
+    'format, product and template go inside settings',
+  );
   assert.throws(() => updateBodyFromFlags({ chooseFace: 'c_1' }), (e: any) => e.code === 'invalid_argument');
 });
 
@@ -225,6 +267,10 @@ test('jobFromFlags: revise targets, edit options, unknown kinds', () => {
   assert.deepEqual(jobFromFlags('revise', { targetCast: 'c_1', targetLook: 'l_2', instruction: 'older' }), { kind: 'revise', instruction: 'older', target: { cast_id: 'c_1', look_id: 'l_2' } });
   assert.deepEqual(jobFromFlags('revise', { episode: '2', targetClip: 'k_4', instruction: 'slower' }), { kind: 'revise', instruction: 'slower', target: { episode_id: 2, clip_id: 'k_4' } });
   assert.deepEqual(jobFromFlags('EDIT', { episode: 'ep_1', music: false, subtitles: true }), { kind: 'edit', episode_id: 'ep_1', options: { subtitles: true, music: false } });
+  assert.deepEqual(jobFromFlags('edit', { episode: '1', cleanSound: true }), { kind: 'edit', episode_id: 1, options: { clean_sound: true } });
+  // A dub's --subtitles is the dub's own, not an edit option.
+  assert.deepEqual(jobFromFlags('dub', { episode: '2', language: ' es ', subtitles: true }), { kind: 'dub', episode_id: 2, language: 'es', subtitles: true });
+  assert.deepEqual(jobFromFlags('dub', { episode: '2', language: 'fr', subtitles: false }), { kind: 'dub', episode_id: 2, language: 'fr' });
   assert.throws(() => jobFromFlags('trailer', {}), (e: any) => e.code === 'invalid_argument');
 });
 
@@ -235,8 +281,12 @@ test('jobCommand round-trips: the printed command sends the same job', async () 
     { kind: 'clips', episode_id: 2, clip_ids: ['k_1'], quality: '1080p' },
     { kind: 'final', episode_id: 'ep_1', resolution: '4k' },
     { kind: 'edit', episode_id: 1, options: { tighten: true, music: false } },
+    { kind: 'edit', episode_id: 2, options: { clean_sound: true } },
+    { kind: 'edit', episode_id: 3, options: { clean_sound: false } },
     { kind: 'revise', target: { episode_id: 1, clip_id: 'k_2' }, instruction: 'calmer' },
     { kind: 'auto', episode_ids: [1, 2] },
+    { kind: 'dub', episode_id: 2, language: 'es', subtitles: true },
+    { kind: 'dub', episode_id: 'ep_1', language: 'ja' },
   ];
   for (const job of jobs) {
     const line = jobCommand('drm_1', job, 'estimate');
@@ -246,4 +296,93 @@ test('jobCommand round-trips: the printed command sends the same job', async () 
     assert.deepEqual(calls[0].body.job, job, line);
   }
   assert.ok(DRAMA_JOB_KINDS.every((k) => jobs.some((j) => j.kind === k) || k === 'plan'));
+});
+
+test('dub quotes first: without --yes it starts nothing; --quote only prices; --yes starts capped at the quote', async () => {
+  const quoted = await runCli(['drama', 'dub', 'drm_1', '2', '--language', 'es', '--subtitles'], (c) => quote(30, c.body.job));
+  assert.deepEqual(quoted.calls.map((c) => `${c.method} ${c.url}`), [`POST ${BASE}/dramas/drm_1/estimate`]);
+  assert.deepEqual(quoted.calls[0].body, { job: { kind: 'dub', episode_id: 2, language: 'es', subtitles: true } });
+
+  const onlyQuote = await runCli(['drama', 'dub', 'drm_1', '2', '--language', 'es', '--quote', '--yes'], (c) => quote(30, c.body.job));
+  assert.deepEqual(onlyQuote.calls.map((c) => c.url), [`${BASE}/dramas/drm_1/estimate`], '--quote never starts, even with --yes');
+
+  const started = await runCli(['drama', 'dub', 'drm_1', 'ep_1', '-l', 'ja', '--yes', '--key', 'k-dub'], (c) => (c.url.endsWith('/estimate') ? quote(30, c.body.job) : drama()));
+  assert.deepEqual(started.calls.map((c) => c.url), [`${BASE}/dramas/drm_1/estimate`, `${BASE}/dramas/drm_1/jobs`]);
+  assert.deepEqual(started.calls[1].body, { job: { kind: 'dub', episode_id: 'ep_1', language: 'ja' }, max_credits: 30 });
+  assert.equal(started.calls[1].headers['Idempotency-Key'], 'k-dub');
+});
+
+test('clip add / clear / upload / remove and remove-episode PATCH one key each; removals need --yes', async () => {
+  const patch = async (argv: string[]) => {
+    const { calls } = await runCli(argv, () => drama());
+    assert.equal(calls.length, 1, argv.join(' '));
+    assert.equal(calls[0].method, 'PATCH');
+    assert.equal(calls[0].url, `${BASE}/dramas/drm_1`);
+    return calls[0].body;
+  };
+  assert.deepEqual(
+    await patch(['drama', 'clip', 'add', 'drm_1', '2', '--prompt', 'She opens the door', '--after', '3', '--seconds', '6', '--cast', 'c_1, c_2', '--location', 'loc_1', '-t', 'Door']),
+    { add_clip: { episode_id: 2, prompt: 'She opens the door', after_clip_id: 3, title: 'Door', seconds: 6, location_id: 'loc_1', cast_ids: ['c_1', 'c_2'] } },
+  );
+  assert.deepEqual(await patch(['drama', 'clip', 'add', 'drm_1', 'ep_1', '-p', 'At the end']), { add_clip: { episode_id: 'ep_1', prompt: 'At the end' } });
+  assert.deepEqual(await patch(['drama', 'clip', 'clear', 'drm_1', '1', 'k_2']), { clear_clip: { episode_id: 1, clip_id: 'k_2' } });
+  assert.deepEqual(
+    await patch(['drama', 'clip', 'upload', 'drm_1', '1', '4', 'https://cdn.example.test/mine.mp4']),
+    { upload_take: { episode_id: 1, clip_id: 4, video_url: 'https://cdn.example.test/mine.mp4' } },
+  );
+  assert.deepEqual(await patch(['drama', 'clip', 'remove', 'drm_1', '1', 'k_5', '--yes']), { remove_clip: { episode_id: 1, clip_id: 'k_5' } });
+  assert.deepEqual(await patch(['drama', 'remove-episode', 'drm_1', '3', '-y']), { remove_episode: { episode_id: 3 } });
+
+  for (const argv of [['drama', 'clip', 'remove', 'drm_1', '1', 'k_5'], ['drama', 'remove-episode', 'drm_1', '3']]) {
+    let calls: Captured[] = [];
+    await assert.rejects(async () => { calls = (await runCli(argv, () => drama())).calls; }, (e: any) => e.code === 'confirmation_required');
+    assert.equal(calls.length, 0, argv.join(' '));
+  }
+});
+
+test('clip upload of a local file uploads it first and sends its URL', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drama-cli-'));
+  const file = join(dir, 'mine.mp4');
+  writeFileSync(file, 'fake mp4');
+  const { calls } = await runCli(['drama', 'clip', 'upload', 'drm_1', '1', 'k_1', file], (c) => {
+    if (c.url.endsWith('/uploads')) {
+      return { object: 'upload', upload_url: 'https://storage.example.test/put', asset_url: 'https://cdn.example.test/mine.mp4', content_type: 'video/mp4', expires_in_seconds: 900 };
+    }
+    if (c.method === 'PUT') return {};
+    return drama();
+  });
+  const last = calls[calls.length - 1];
+  assert.equal(last.method, 'PATCH');
+  assert.deepEqual(last.body, { upload_take: { episode_id: 1, clip_id: 'k_1', video_url: 'https://cdn.example.test/mine.mp4' } });
+});
+
+test('create --template alone is a source; templates, template and looks read the free catalogs', async () => {
+  const created = await runCli(['drama', 'create', '--template', 'mother-in-law'], () => drama());
+  assert.deepEqual(created.calls.map((c) => [c.method, c.url, c.body]), [['POST', `${BASE}/dramas`, { template_id: 'mother-in-law' }]]);
+
+  const tpl = {
+    object: 'drama_template', id: 'mother-in-law', category: 'micro-drama', title: 'T', logline: 'L', style: 'k-drama', aspect_ratio: '9:16',
+    format: 'series', seconds: 90, product_placement: false, preview_url: null, poster_url: null,
+  };
+  const all = await runCli(['drama', 'templates'], () => ({ object: 'list', data: [tpl] }));
+  assert.deepEqual(all.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas/templates`]);
+  assert.ok(all.out.includes('mother-in-law'));
+  const some = await runCli(['drama', 'templates', '--category', 'Talking-Object'], () => ({ object: 'list', data: [] }));
+  assert.deepEqual(some.calls.map((c) => c.url), [`${BASE}/dramas/templates?category=talking-object`]);
+  const one = await runCli(['drama', 'template', 'mother-in-law'], () => ({ ...tpl, brief: 'The whole story.' }));
+  assert.deepEqual(one.calls.map((c) => c.url), [`${BASE}/dramas/templates/mother-in-law`]);
+  assert.ok(one.out.includes('The whole story.'));
+  const looks = await runCli(['drama', 'looks'], () => ({ object: 'list', data: [{ object: 'drama_look', id: 'crochet', label: 'Crochet', blurb: 'Knitted yarn', family: 'animated', preview_url: null }] }));
+  assert.deepEqual(looks.calls.map((c) => c.url), [`${BASE}/dramas/looks`]);
+  assert.ok(looks.out.includes('crochet'));
+});
+
+test('episode prints its films (the current one marked) and its dubs', async () => {
+  const ep = await runCli(['drama', 'episode', 'drm_1', '1'], () => ({
+    object: 'drama_episode', id: 'ep_1', index: 1, title: 'x', plan_status: 'ready', film_url: null, clips: [],
+    films: [{ id: 'ed_1', name: 'Edit 1', status: 'ready', url: 'https://cdn.example.test/e1.mp4', seconds: 30, current: true, film_run_id: 'dash_video_v1' }],
+    dubs: [{ id: 'dub_1', language: 'es', status: 'ready', url: 'https://cdn.example.test/es.mp4', subtitles: true, error: null, run_id: null }],
+  }));
+  assert.ok(ep.out.includes('https://cdn.example.test/e1.mp4'));
+  assert.ok(ep.out.includes('https://cdn.example.test/es.mp4'));
 });

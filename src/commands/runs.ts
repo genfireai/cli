@@ -1,10 +1,10 @@
 import { Command } from 'commander';
 import { GenFireApiError } from '@genfire/sdk';
 import { createClient } from '../client.js';
-import { CliError } from '../errors.js';
+import { CliError, exitCodeOf } from '../errors.js';
 import { bold, cyan, dim, green, printResult, printTable, red, yellow } from '../output.js';
 import { join } from 'node:path';
-import { downloadOutputs, extractOutputUrls, lastFrameUrlOf, waitForRun } from '../runHelpers.js';
+import { downloadOutputs, extractOutputUrls, lastFrameUrlOf, runExitCode, waitForRun } from '../runHelpers.js';
 
 function statusColor(status: string): string {
   if (status === 'completed') return green(status);
@@ -191,13 +191,18 @@ export function registerRunsCommand(program: Command): void {
         runIds.map((id) => waitForRun(client, id, { intervalMs, timeoutMs }))
       );
       const results: Array<Record<string, unknown>> = [];
+      // The exit code of the first run that did not complete (agent contract:
+      // 6 still running at the deadline, 7 deleted, 5 refused, 4 credits, 1 failed).
+      let exitCode = 0;
       for (const [i, outcome] of settled.entries()) {
         const id = runIds[i];
         if (outcome.status === 'rejected') {
+          if (exitCode === 0) exitCode = exitCodeOf(outcome.reason);
           results.push({ id, status: 'unknown', error: (outcome.reason as Error)?.message ?? String(outcome.reason) });
           continue;
         }
         const run = outcome.value;
+        if (exitCode === 0 && run.status !== 'completed') exitCode = runExitCode(run);
         const outputs = run.status === 'completed' ? extractOutputUrls(run, run.capability) : [];
         let downloaded: string[] | undefined;
         if (opts.output && outputs.length > 0) {
@@ -221,6 +226,6 @@ export function registerRunsCommand(program: Command): void {
           for (const path of (r.downloaded_to as string[] | undefined) ?? []) process.stdout.write(`  ${dim('Saved:')} ${path}\n`);
         }
       });
-      if (results.some((r) => r.status !== 'completed')) process.exitCode = 1;
+      if (exitCode !== 0) process.exitCode = exitCode;
     });
 }

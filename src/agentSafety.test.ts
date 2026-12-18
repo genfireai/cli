@@ -7,6 +7,7 @@ import type { Run } from '@genfire/sdk';
 import { setGlobalFlags } from './output.js';
 import { reportRunCompletion } from './runHelpers.js';
 import { buildMcpServerEntry } from './commands/mcp.js';
+import { claudeCodeAddArgs } from './mcpHosts.js';
 
 // Two things an agent driving the CLI (Claude Code, a script, CI) depends on:
 //  1. With --json, a run that ends `failed` prints its JSON AND exits non-zero.
@@ -96,6 +97,9 @@ test('mcp setup: Cursor entry is { url, headers }', () => {
 });
 
 test('mcp setup: Claude Code is registered for every project (--scope user)', () => {
-  const src = readFileSync(join(here, 'commands', 'mcp.ts'), 'utf8');
-  assert.match(src, /'mcp', 'add',\s*\n\s*'--transport', 'http',\s*\n\s*'--scope', 'user',/);
+  // The host table moved to mcpHosts.ts; assert the argv it builds.
+  const args = claudeCodeAddArgs('genfire', 'https://mcp.genfire.ai/mcp', { Authorization: 'Bearer k' });
+  assert.deepEqual(args.slice(0, 8), ['mcp', 'add', '--transport', 'http', '--scope', 'user', 'genfire', 'https://mcp.genfire.ai/mcp']);
+  // `--header` is variadic in the claude CLI, so it must come after the name and URL.
+  assert.deepEqual(args.slice(8), ['--header', 'Authorization: Bearer k']);
 });

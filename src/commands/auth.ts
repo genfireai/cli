@@ -7,6 +7,7 @@ import {
 } from '@genfire/sdk';
 import { pollCliAuthSession } from '../cliAuthPoll.js';
 import { CliError } from '../errors.js';
+import { EXIT_CODES } from '../agentContract.js';
 import { readConfig, resolveApiKey, resolveBaseUrl } from '../config.js';
 import { deleteCredentials, getFallbackPath, isUsingKeychain, saveCredentials } from '../credentials.js';
 import { generatePkcePair } from '../pkce.js';
@@ -61,8 +62,14 @@ const CLI_DEFAULT_SCOPES = [
   'tasks:write',
   'agent:read',
   'agent:write',
+  'employees:read',
+  'employees:write',
+  'memory:read',
+  'memory:write',
   'shopify:read',
-  'shopify:write'
+  'shopify:write',
+  'edits:write',
+  'limits:write'
 ] as const;
 
 async function tryOpenBrowser(url: string): Promise<boolean> {
@@ -250,7 +257,8 @@ export function registerAuthCommands(program: Command): void {
             process.stderr.write(`${dim('Run')} genfire auth login\n`);
           }
         );
-        process.exitCode = 1;
+        // 3 = auth (agent contract exit codes): an agent can branch on it.
+        process.exitCode = EXIT_CODES.auth;
         return;
       }
 

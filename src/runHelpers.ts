@@ -5,6 +5,7 @@ import { dirname, basename, extname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { publicApiRequest } from './client.js';
+import { EXIT_CODES, exitCodeFor } from './agentContract.js';
 import { CliError } from './errors.js';
 import { dim, getGlobalFlags, green, yellow, printResult } from './output.js';
 import { findExtensionSibling, uploadLocalFile, type UploadLocalFileOptions } from './upload.js';
@@ -28,7 +29,47 @@ export interface WaitOptions {
   longPoll?: boolean;
 }
 
-const TERMINAL_STATUSES = new Set(['completed', 'failed']);
+/**
+ * Statuses a run never leaves. `deleted` is what a run deleted mid-wait (or a
+ * replayed create whose run was deleted) answers with: no output will ever
+ * arrive, so waiting on it would only burn the whole timeout. `cancelled` /
+ * `canceled` are listed for safety: the API reports a cancel as `failed` with
+ * `error.code: 'cancelled'`, but a waiter must never hang on either spelling.
+ */
+export const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'deleted', 'cancelled', 'canceled']);
+const TERMINAL_STATUSES = TERMINAL_RUN_STATUSES;
+
+/** True for a status the run will never leave (see TERMINAL_RUN_STATUSES). */
+export function isTerminalRunStatus(status: string | null | undefined): boolean {
+  return TERMINAL_RUN_STATUSES.has(String(status || '').toLowerCase());
+}
+
+/**
+ * How often a non-interactive wait reports progress. A person watching a
+ * terminal sees one line rewritten in place; an agent or a log file sees
+ * every write, so there it is one line per interval, not one per poll.
+ */
+export const NON_INTERACTIVE_TICK_MS = 30_000;
+
+/**
+ * Wraps a progress callback so that, when stderr is not a terminal, it fires
+ * at most once per `NON_INTERACTIVE_TICK_MS` (the final, terminal tick always
+ * goes through).
+ */
+export function throttleTicks<T extends { status: string }>(
+  onTick: ((run: T, elapsedMs: number) => void) | undefined,
+  interactive: boolean = process.stderr.isTTY === true,
+  everyMs: number = NON_INTERACTIVE_TICK_MS
+): ((run: T, elapsedMs: number) => void) | undefined {
+  if (!onTick || interactive) return onTick;
+  let last = -Infinity;
+  return (run, elapsedMs) => {
+    if (isTerminalRunStatus(run.status) || elapsedMs - last >= everyMs) {
+      last = elapsedMs;
+      onTick(run, elapsedMs);
+    }
+  };
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -53,7 +94,8 @@ function sdkRawGet(client: GenFireClient): RawGet | null {
   return typeof fn === 'function' ? (fn as RawGet).bind(client) : null;
 }
 
-export async function waitForRun(client: GenFireClient, runId: string, options: WaitOptions = {}): Promise<Run> {
+export async function waitForRun(client: GenFireClient, runId: string, waitOptions: WaitOptions = {}): Promise<Run> {
+  const options: WaitOptions = { ...waitOptions, onTick: throttleTicks(waitOptions.onTick) };
   const intervalMs = options.intervalMs ?? POLL_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? POLL_MAX_MS;
   const startedAt = Date.now();
@@ -147,7 +189,7 @@ export interface CanvasWorkflowRunStatus {
 // A canvas run is 'cancelled'-terminal as well as completed/failed — the
 // executor writes all three (backend RunStatus), and waiting past a cancel
 // would burn the whole timeout for a run that is never coming back.
-const CANVAS_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+const CANVAS_TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'deleted']);
 
 export interface CanvasWaitOptions {
   intervalMs?: number;
@@ -184,8 +226,9 @@ export function canvasRunPath(workflowId: string, runId: string): string {
 export async function waitForCanvasRun(
   workflowId: string,
   runId: string,
-  options: CanvasWaitOptions = {}
+  waitOptions: CanvasWaitOptions = {}
 ): Promise<CanvasWorkflowRunStatus> {
+  const options: CanvasWaitOptions = { ...waitOptions, onTick: throttleTicks(waitOptions.onTick) };
   const intervalMs = options.intervalMs ?? POLL_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? POLL_MAX_MS;
   const request = options.request ?? publicApiRequest;
@@ -480,8 +523,11 @@ export function lastFrameTargetPath(
 export function reportRunCompletion(run: Run, downloadedPaths: string[], opts: { lastFrameSaved?: boolean } = {}): void {
   // With --json the failed run prints as JSON on stdout instead of throwing
   // below, so the exit code is the only failure signal an agent or script
-  // gets: a failed run must never exit 0.
-  if (getGlobalFlags().json && run.status === 'failed') process.exitCode = 1;
+  // gets: a failed run must never exit 0. The code says why (agent contract):
+  // 5 a policy refusal, 4 credits, 6 a timeout, 7 a deleted run, else 1.
+  if (getGlobalFlags().json && run.status !== 'completed' && isTerminalRunStatus(run.status)) {
+    process.exitCode = runExitCode(run);
+  }
   printResult({ run, downloaded_to: downloadedPaths }, () => {
     if (run.status === 'completed') {
       process.stderr.write(`${green('Run completed.')} ${dim(`(${run.id})`)}\n`);
@@ -500,11 +546,27 @@ export function reportRunCompletion(run: Run, downloadedPaths: string[], opts: {
       }
     } else if (run.status === 'failed') {
       // Carries the run id, so it prints as "Run <id> failed: …" + the `runs get` hint.
-      throw new CliError(run.error?.message || 'no error detail was recorded', run.error?.code || 'run_failed', 1, run.id);
+      throw new CliError(run.error?.message || 'no error detail was recorded', run.error?.code || 'run_failed', runExitCode(run), run.id);
+    } else if (isTerminalRunStatus(run.status)) {
+      // `deleted` (or a cancel spelled as its own status): over, and no output.
+      const status = String(run.status);
+      throw new CliError(`Run ${run.id} is ${status}; it has no output.`, status === 'deleted' ? 'run_deleted' : 'cancelled', runExitCode(run));
     } else {
       process.stderr.write(`${dim(`Run is ${run.status}. Use \`genfire runs get ${run.id}\` to check later.`)}\n`);
     }
   });
+}
+
+/**
+ * The exit code for a run that ended without output: a deleted run is gone
+ * (7), a failed one maps its error code (policy 5, credits 4, timeout 6,
+ * anything else 1).
+ */
+export function runExitCode(run: Pick<Run, 'status' | 'error'>): number {
+  const status = String(run.status);
+  if (status === 'completed') return EXIT_CODES.ok;
+  if (status === 'deleted') return EXIT_CODES.not_found;
+  return exitCodeFor({ code: run.error?.code || (status === 'failed' ? 'run_failed' : 'cancelled'), hasRun: true });
 }
 
 export function isApiError(err: unknown): err is GenFireApiError {

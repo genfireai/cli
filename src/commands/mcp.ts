@@ -1,179 +1,109 @@
 import { Command } from 'commander';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { homedir, platform } from 'node:os';
-import { join } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { resolveApiKey } from '../config.js';
-import { CliError } from '../errors.js';
-import { bold, cyan, dim, green, printResult, yellow } from '../output.js';
-
-const execFileAsync = promisify(execFile);
-
-const MCP_SERVER_URL = 'https://mcp.genfire.ai/mcp';
-
-type McpClient = 'claude-code' | 'claude-desktop' | 'cursor';
-
-function claudeDesktopConfigPath(): string {
-  if (platform() === 'win32') {
-    return join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json');
-  }
-  if (platform() === 'darwin') {
-    return join(homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
-  }
-  return join(homedir(), '.config', 'Claude', 'claude_desktop_config.json');
-}
-
-function cursorConfigPath(): string {
-  return join(homedir(), '.cursor', 'mcp.json');
-}
-
-async function setupClaudeCode(apiKey: string): Promise<void> {
-  try {
-    // --scope user: every project on this machine, not only the folder the
-    // command happened to run in (Claude Code's default scope is `local`).
-    await execFileAsync('claude', [
-      'mcp', 'add',
-      '--transport', 'http',
-      '--scope', 'user',
-      'genfire',
-      MCP_SERVER_URL,
-      '--header', `Authorization: Bearer ${apiKey}`
-    ]);
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') {
-      throw new CliError(
-        'claude CLI not found. Install Claude Code first: https://claude.ai/code',
-        'claude_cli_not_found'
-      );
-    }
-    // claude mcp add exits non-zero if the server already exists; treat as success
-    if (!(err?.stderr as string | undefined)?.includes('already exists')) {
-      throw err;
-    }
-  }
-}
+import { isNonInteractive } from '../agentContract.js';
+import { getGlobalFlags, printJson } from '../output.js';
+import { runHostSetup, type SetupOptions } from '../hostSetup.js';
+import { HOST_IDS, MCP_SERVER_URL, buildJsonEntry } from '../mcpHosts.js';
 
 /**
- * The env var that carries the key for Claude Desktop's bridge. In env, not
- * argv, so it is not visible in the process list.
- */
-const DESKTOP_AUTH_ENV = 'GENFIRE_AUTH_HEADER';
-
-/**
- * One client's `mcpServers.genfire` entry, in the shape that client reads
- * (the same shapes installer/src/clients.js writes):
+ * One host's `mcpServers.genfire` entry, in the shape that host reads:
  *  - Claude Desktop: claude_desktop_config.json launches stdio servers only, so
  *    the entry runs the `mcp-remote` bridge, which speaks Streamable HTTP to us.
  *  - Cursor: ~/.cursor/mcp.json takes a remote server as { url, headers }.
  * Earlier builds wrote `{ transport: { type, url, headers } }`, which neither
- * client reads; those keys are dropped when the entry is rewritten.
+ * host reads; those keys are dropped when the entry is rewritten. Every host's
+ * shape lives in mcpHosts.ts; this stays as the stable entry point.
  */
 export function buildMcpServerEntry(
   client: 'claude-desktop' | 'cursor',
   existing: unknown,
   apiKey: string
 ): Record<string, unknown> {
-  const base: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing)
-    ? { ...(existing as Record<string, unknown>) }
-    : {};
-  for (const stale of ['transport', 'url', 'type', 'headers', 'serverUrl', 'httpUrl', 'command', 'args']) {
-    delete base[stale];
-  }
-  if (client === 'cursor') {
-    return { ...base, url: MCP_SERVER_URL, headers: { Authorization: `Bearer ${apiKey}` } };
-  }
-  const env = { ...((base.env as Record<string, string> | undefined) ?? {}), [DESKTOP_AUTH_ENV]: `Bearer ${apiKey}` };
-  return {
-    ...base,
-    command: 'npx',
-    args: ['-y', 'mcp-remote', MCP_SERVER_URL, '--transport', 'http-only', '--header', `Authorization:\${${DESKTOP_AUTH_ENV}}`],
-    env,
-  };
+  return buildJsonEntry(client, existing, MCP_SERVER_URL, apiKey);
 }
 
-async function setupConfigFile(client: 'claude-desktop' | 'cursor', path: string, apiKey: string): Promise<'created' | 'updated'> {
-  let existing: Record<string, unknown> = {};
-  try {
-    const raw = await readFile(path, 'utf8');
-    existing = JSON.parse(raw);
-  } catch (err: any) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
+interface SetupFlags {
+  client?: string[];
+  apiKey?: string;
+  oauth?: boolean;
+  url?: string;
+  endpoint?: string;
+  dryRun?: boolean;
+  yes?: boolean;
+  skills?: boolean;
+  mcp?: boolean;
+}
 
-  const mcpServers = (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
-  const alreadyPresent = 'genfire' in mcpServers;
+const collect = (value: string, previous: string[] = []) => [...previous, value];
 
-  mcpServers['genfire'] = buildMcpServerEntry(client, mcpServers['genfire'], apiKey);
+/** The flags `genfire mcp setup` and `genfire agent setup` share. */
+export function addHostSetupOptions(command: Command): Command {
+  return command
+    .option('--client <ids>', `Only these hosts (comma-separated or repeated): ${HOST_IDS.join(', ')}, or all. Set up even when not detected. Default: every host found on this machine`, collect)
+    .option('--oauth', 'Write no API key: each host signs in to Genfire with OAuth on first use (and a key written earlier is removed)')
+    .option('--api-key <key>', 'Write this API key instead of your stored login (default: the key from `genfire auth login` or GENFIRE_API_KEY; none = OAuth)')
+    .option('--endpoint <name>', 'mcp (full tool set, default) | claude (no-generation edition) | lite (compact tool set)', 'mcp')
+    .option('--url <url>', 'A different server URL (https, or http on 127.0.0.1/localhost)')
+    .option('--dry-run', 'Show what would change; write nothing')
+    .option('-y, --yes', 'Do not ask for confirmation (never asked when an agent or script runs it)');
+}
 
-  existing.mcpServers = mcpServers;
-
-  await mkdir(join(path, '..'), { recursive: true });
-  await writeFile(path, JSON.stringify(existing, null, 2) + '\n', 'utf8');
-
-  return alreadyPresent ? 'updated' : 'created';
+/** Run a setup and exit with its contract code (0 ok, 1 failed, 2 usage, 7 no host found). */
+export async function runSetupCommand(mode: SetupOptions['mode'], flags: SetupFlags, extra: { uninstall?: boolean } = {}): Promise<void> {
+  const json = Boolean(getGlobalFlags().json);
+  const stored = flags.oauth || flags.apiKey || extra.uninstall ? null : await resolveApiKey();
+  const report = await runHostSetup(
+    {
+      mode,
+      clients: flags.client ?? [],
+      apiKey: flags.apiKey ?? null,
+      oauth: Boolean(flags.oauth),
+      url: flags.url ?? null,
+      endpoint: flags.endpoint ?? null,
+      dryRun: Boolean(flags.dryRun),
+      uninstall: Boolean(extra.uninstall),
+      yes: Boolean(flags.yes),
+      json,
+      mcp: flags.mcp !== false,
+      skills: flags.skills !== false,
+    },
+    { storedKey: stored?.apiKey ?? null, interactive: !isNonInteractive() }
+  );
+  if (json) printJson(report);
+  if (report.exit_code !== 0) process.exitCode = report.exit_code;
 }
 
 export function registerMcpCommand(program: Command): void {
-  const mcp = program.command('mcp').description('Manage Genfire MCP server configuration');
+  const mcp = program.command('mcp').description('Add the Genfire MCP server to your AI hosts (Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf)');
+
+  addHostSetupOptions(
+    mcp
+      .command('setup')
+      .description('Add the Genfire MCP server to every AI host found on this machine (or --client), in each host\'s own config format. Safe to re-run. For MCP plus the Genfire skills: genfire agent setup')
+  ).action(async (flags: SetupFlags) => {
+    await runSetupCommand('mcp_setup', flags);
+  });
 
   mcp
-    .command('setup')
-    .description('Configure the Genfire MCP server in your AI client using your stored credentials')
-    .option('--client <client>', 'Target client: claude-code (default), claude-desktop, or cursor')
-    .option('--api-key <key>', 'Use this API key instead of the stored credential')
-    .action(async (options: { client?: string; apiKey?: string }) => {
-      const client = (options.client ?? 'claude-code') as McpClient;
-      if (!['claude-code', 'claude-desktop', 'cursor'].includes(client)) {
-        throw new CliError(
-          `Unknown client "${client}". Choose: claude-code, claude-desktop, cursor`,
-          'invalid_client'
-        );
-      }
+    .command('remove')
+    .description('Remove the Genfire MCP entry from every host found (or --client)')
+    .option('--client <ids>', `Only these hosts: ${HOST_IDS.join(', ')}, or all`, collect)
+    .option('--dry-run', 'Show what would change; write nothing')
+    .option('-y, --yes', 'Do not ask for confirmation')
+    .action(async (flags: SetupFlags) => {
+      await runSetupCommand('mcp_setup', flags, { uninstall: true });
+    });
 
-      let apiKey: string;
-      if (options.apiKey) {
-        apiKey = options.apiKey.trim();
-      } else {
-        const resolved = await resolveApiKey();
-        if (!resolved) {
-          throw new CliError(
-            'Not authenticated. Run `genfire auth login` first.',
-            'not_authenticated'
-          );
-        }
-        apiKey = resolved.apiKey;
-      }
-
-      if (client === 'claude-code') {
-        await setupClaudeCode(apiKey);
-        printResult(
-          { ok: true, client, url: MCP_SERVER_URL },
-          () => {
-            process.stderr.write(
-              `${green('Genfire MCP configured for Claude Code.')}\n` +
-              `${dim('Server:')} ${cyan(MCP_SERVER_URL)}\n` +
-              `${dim('Run')} ${bold('/mcp')} ${dim('in Claude Code to confirm Genfire is connected.')}\n`
-            );
-          }
-        );
+  mcp
+    .command('url')
+    .description('Print the Genfire MCP server URL and the one-click claude.ai connector link')
+    .action(() => {
+      const claudeLink = `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Genfire&connectorUrl=${encodeURIComponent(MCP_SERVER_URL)}`;
+      if (getGlobalFlags().json) {
+        printJson({ url: MCP_SERVER_URL, transport: 'streamable-http', auth: 'oauth (or Authorization: Bearer <GENFIRE_API_KEY>)', claude_connector_link: claudeLink });
         return;
       }
-
-      const configPath = client === 'cursor' ? cursorConfigPath() : claudeDesktopConfigPath();
-      const action = await setupConfigFile(client === 'cursor' ? 'cursor' : 'claude-desktop', configPath, apiKey);
-
-      printResult(
-        { ok: true, client, config_path: configPath, action, url: MCP_SERVER_URL },
-        () => {
-          process.stderr.write(
-            `${green(`Genfire MCP ${action === 'created' ? 'added to' : 'updated in'} ${client === 'cursor' ? 'Cursor' : 'Claude Desktop'}`)}\n` +
-            `${dim('Config:')} ${configPath}\n` +
-            `${dim('Server:')} ${cyan(MCP_SERVER_URL)}\n` +
-            `${yellow('Restart')} ${client === 'cursor' ? 'Cursor' : 'Claude Desktop'} ${dim('then check MCP tools are available.')}\n` +
-            (client === 'cursor' ? '' : `${dim('Claude Desktop starts the server through npx mcp-remote, so Node.js must be installed. Or skip this file: Settings → Connectors → Add custom connector →')} ${cyan(MCP_SERVER_URL)}\n`)
-          );
-        }
-      );
+      process.stdout.write(`${MCP_SERVER_URL}\n`);
+      process.stderr.write(`claude.ai one-click: ${claudeLink}\n`);
     });
 }
