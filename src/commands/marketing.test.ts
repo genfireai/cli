@@ -24,6 +24,15 @@ async function run(
   process.env.GENFIRE_API_KEY = 'test-key';
   process.env.GENFIRE_API_BASE_URL = 'https://api.example.test/v1';
   const calls: Captured[] = [];
+  // Swallow the command's printed text (strings); pass the test runner's own
+  // stream (buffers) through. Stray CLI output on this process's stdout
+  // intermittently broke the runner's stream in CI ("Unable to deserialize
+  // cloned data").
+  const originalOut = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    if (typeof chunk !== 'string') return (originalOut as (...args: unknown[]) => boolean).call(process.stdout, chunk, ...rest);
+    return true;
+  }) as typeof process.stdout.write;
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     const req: Captured = {
       url: String(url),
@@ -40,6 +49,7 @@ async function run(
     register(program);
     await program.parseAsync(['node', 'genfire', ...argv]);
   } finally {
+    process.stdout.write = originalOut;
     globalThis.fetch = originalFetch;
     if (originalKey === undefined) delete process.env.GENFIRE_API_KEY; else process.env.GENFIRE_API_KEY = originalKey;
     if (originalBase === undefined) delete process.env.GENFIRE_API_BASE_URL; else process.env.GENFIRE_API_BASE_URL = originalBase;

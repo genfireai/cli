@@ -19,6 +19,16 @@ async function runCli(argv: string[], response: unknown = { object: 'list', data
   const calls: Captured[] = [];
   process.env.GENFIRE_API_KEY = 'test-key';
   process.env.GENFIRE_API_BASE_URL = 'https://api.example.test/v1';
+  // Swallow the commands' printed output: the test runner reads this file's
+  // results over the same stdout, and stray CLI text (ANSI colour codes
+  // included) intermittently broke that stream in CI ("Unable to deserialize
+  // cloned data").
+  const originalOut = process.stdout.write;
+  // Strings are the command's output; anything else is the test runner's own stream.
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    if (typeof chunk !== 'string') return (originalOut as (...args: unknown[]) => boolean).call(process.stdout, chunk, ...rest);
+    return true;
+  }) as typeof process.stdout.write;
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     calls.push({
       url: String(url),
@@ -34,6 +44,7 @@ async function runCli(argv: string[], response: unknown = { object: 'list', data
     registerMoodboardsCommand(program);
     await program.parseAsync(argv, { from: 'user' });
   } finally {
+    process.stdout.write = originalOut;
     globalThis.fetch = originalFetch;
     if (originalKey === undefined) delete process.env.GENFIRE_API_KEY;
     else process.env.GENFIRE_API_KEY = originalKey;
