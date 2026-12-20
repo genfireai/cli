@@ -5,11 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import {
+  ANIME_ENGINES,
+  ANIME_TEMPOS,
   DRAMA_ENGINES,
+  DRAMA_FORMATS,
   DRAMA_JOB_KINDS,
+  addCastFromFlags,
+  animeFromFlags,
   createSettingsFromFlags,
   jobCommand,
   jobFromFlags,
+  referencesFromFlags,
   registerDramaCommand,
   stepCommand,
   updateBodyFromFlags,
@@ -88,7 +94,7 @@ test('drama is hidden and has the full verb set', () => {
   assert.ok(cmd);
   assert.equal((cmd as any)._hidden, true);
   assert.deepEqual(cmd.commands.map((c) => c.name()), [
-    'create', 'list', 'get', 'episode', 'estimate', 'run', 'dub', 'update', 'clip', 'remove-episode', 'stop', 'export', 'templates', 'template', 'looks',
+    'create', 'list', 'get', 'episode', 'estimate', 'run', 'dub', 'update', 'clip', 'add-episode', 'add-cast', 'elements', 'import-cast', 'remove-episode', 'stop', 'export', 'templates', 'template', 'looks',
   ]);
   const clip = cmd.commands.find((c) => c.name() === 'clip')!;
   assert.deepEqual(clip.commands.map((c) => c.name()), ['add', 'clear', 'upload', 'remove']);
@@ -385,4 +391,71 @@ test('episode prints its films (the current one marked) and its dubs', async () 
   }));
   assert.ok(ep.out.includes('https://cdn.example.test/e1.mp4'));
   assert.ok(ep.out.includes('https://cdn.example.test/es.mp4'));
+});
+
+test('anime: create sends studio, the anime settings and cast seeds; update sends settings.anime; list and looks filter by studio', async () => {
+  assert.deepEqual([...DRAMA_FORMATS], ['series', 'film', 'scene']);
+  assert.deepEqual([...ANIME_TEMPOS], ['auto', 'one_take', 'slow', 'steady', 'fast', 'rapid']);
+  const dir = mkdtempSync(join(tmpdir(), 'drama-cli-'));
+  const castFile = join(dir, 'cast.json');
+  writeFileSync(castFile, JSON.stringify([{ name: 'Rin', description: 'tall, cropped grey coat', age: 27 }, { kind: 'location', name: 'The Rooftop' }]));
+  const created = await runCli([
+    'drama', 'create', '--idea', 'two rivals meet on a rooftop in the rain', '--studio', 'Anime', '--format', 'scene', '--episode-seconds', '30',
+    '--style', 'heavy-ink-action', '--palette', 'storm-violet', '--tempo', 'one take', '--genre', 'Fight', '--fps', '12', '--language', 'ja',
+    '--cast', castFile,
+  ], () => drama());
+  assert.equal(created.calls.length, 1);
+  assert.deepEqual(created.calls[0].body, {
+    idea: 'two rivals meet on a rooftop in the rain', studio: 'anime', format: 'scene', episode_seconds: 30, style: 'heavy-ink-action', language: 'ja',
+    anime: { palette: 'storm-violet', tempo: 'one_take', genre: 'fight', fps: 12 },
+    cast: [{ name: 'Rin', description: 'tall, cropped grey coat', age: 27 }, { kind: 'location', name: 'The Rooftop' }],
+  });
+  await assert.rejects(runCli(['drama', 'create', '--idea', 'x', '--studio', 'opera'], () => drama()), (e: any) => e.code === 'invalid_argument');
+
+  const updated = await runCli(['drama', 'update', 'drm_1', '--tempo', 'slow', '--palette', 'none', '--fps', '8'], () => drama());
+  assert.deepEqual(updated.calls[0].body, { settings: { anime: { palette: null, tempo: 'slow', fps: 8 } } });
+  assert.equal(animeFromFlags({}, true), undefined);
+  assert.deepEqual(animeFromFlags({ style: 'flat-vector' }, true), { style: 'flat-vector' });
+
+  const listed = await runCli(['drama', 'list', '--studio', 'anime', '-q', 'rain'], () => ({ object: 'list', data: [] }));
+  assert.deepEqual(listed.calls.map((c) => c.url), [`${BASE}/dramas?q=rain&studio=anime`]);
+  const catalog = {
+    object: 'list', studio: 'anime',
+    data: [{ id: 'flat-vector', label: 'Flat Vector', blurb: 'Clean flat shapes', medium: 'graphic', preview_url: null }],
+    palettes: [{ id: 'ember', label: 'Ember', blurb: 'Hot', hexes: ['#000000'] }],
+    tempos: [{ id: 'fast', label: 'Fast', hint: '' }], genres: [{ id: 'fight', label: 'Fight', hint: '' }],
+    fps: [{ fps: 12, label: '12', hint: '' }], formats: [{ id: 'scene', label: 'One scene', hint: '' }],
+  };
+  const looks = await runCli(['drama', 'looks', '--studio', 'anime'], () => catalog);
+  assert.deepEqual(looks.calls.map((c) => c.url), [`${BASE}/dramas/looks?studio=anime`]);
+  assert.ok(looks.out.includes('flat-vector') && looks.out.includes('ember'));
+});
+
+test('add-episode and add-cast PATCH one key each', async () => {
+  const ep = await runCli(['drama', 'add-episode', 'drm_1'], () => drama());
+  assert.deepEqual(ep.calls.map((c) => [c.method, c.url, c.body]), [['PATCH', `${BASE}/dramas/drm_1`, { add_episode: true }]]);
+  const cast = await runCli(['drama', 'add-cast', 'drm_1', 'The Blade', '--kind', 'Prop', '-d', 'a notched black sword', '-r', 'heirloom'], () => drama());
+  assert.deepEqual(cast.calls[0].body, { add_cast: { name: 'The Blade', kind: 'prop', description: 'a notched black sword', role: 'heirloom' } });
+  assert.throws(() => addCastFromFlags('  ', {}), (e: any) => e.code === 'invalid_argument');
+});
+
+test('anime: pictures by role on create, takes on a job, the elements list and import-cast', async () => {
+  assert.deepEqual([...ANIME_ENGINES], ['prime', 'pro', 'fast', 'kling', 'seedance26', 'seedance26_flash', 'muse']);
+  assert.deepEqual(referencesFromFlags({ startImage: 'https://x/a.png', reference: 'https://x/b.png, https://x/c.png' }), [
+    { role: 'start', url: 'https://x/a.png' }, { role: 'reference', url: 'https://x/b.png' }, { role: 'reference', url: 'https://x/c.png' },
+  ]);
+  assert.equal(referencesFromFlags({}), undefined);
+  const created = await runCli(['drama', 'create', '--idea', 'a duel', '--studio', 'anime', '--engine', 'kling', '--start-image', 'https://x/a.png', '--end-image', 'https://x/z.png'], () => drama());
+  assert.equal(created.calls[0].body.engine, 'kling');
+  assert.deepEqual(created.calls[0].body.references, [{ role: 'start', url: 'https://x/a.png' }, { role: 'end', url: 'https://x/z.png' }]);
+
+  assert.deepEqual(jobFromFlags('clips', { episode: '1', takes: '3' }), { kind: 'clips', episode_id: 1, takes: 3 });
+  assert.deepEqual(jobFromFlags('clips', { episode: '1', takes: '9' }).takes, 4);
+  assert.equal(jobFromFlags('clips', { episode: '1', takes: '1' }).takes, undefined);
+
+  const elements = await runCli(['drama', 'elements', '--kind', 'Character', '-q', 'rin'], () => ({ object: 'list', data: [{ drama_id: 'drm_0', drama_title: 'Duel', cast_id: 'c_7', kind: 'character', name: 'Rin', thumb_url: null }] }));
+  assert.deepEqual(elements.calls.map((c) => c.url), [`${BASE}/dramas/elements?kind=character&q=rin`]);
+  assert.ok(elements.out.includes('Rin'));
+  const imported = await runCli(['drama', 'import-cast', 'drm_1', 'drm_0', 'c_7'], () => drama());
+  assert.deepEqual(imported.calls.map((c) => [c.method, c.url, c.body]), [['PATCH', `${BASE}/dramas/drm_1`, { import_cast: { from_drama_id: 'drm_0', cast_id: 'c_7' } }]]);
 });

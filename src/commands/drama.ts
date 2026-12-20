@@ -15,7 +15,7 @@ import { uploadLocalFile } from '../upload.js';
  * `create` starts the free analysis (from a script, an idea or a template:
  * `templates`, `template`, `looks` are the free catalogs); then one job at a
  * time — faces, cast, plan, clips, final, edit, revise, auto, dub — and `get`
- * to follow it. `clip add|clear|upload|remove` and `remove-episode` are free
+ * to follow it. `clip add|clear|upload|remove`, `add-episode`, `add-cast` and `remove-episode` are free
  * edits.
  *
  * Paid jobs are QUOTE, THEN CONFIRM: `run` without --yes or --max-credits
@@ -31,11 +31,26 @@ export const DRAMA_JOB_KINDS = ['faces', 'cast', 'plan', 'clips', 'final', 'edit
 export const DRAMA_EXPORT_KINDS = ['episode', 'season', 'pack'] as const;
 /** Video engines, the default first. */
 export const DRAMA_ENGINES = ['prime', 'pro', 'fast'] as const;
-export const DRAMA_FORMATS = ['series', 'film'] as const;
+/** An anime drama's engines: the Drama three plus four more (`genfire drama looks --studio anime` lists them). */
+export const ANIME_ENGINES = [...DRAMA_ENGINES, 'kling', 'seedance26', 'seedance26_flash', 'muse'] as const;
+/** Takes of each clip one anime clips or auto job may shoot. */
+export const MAX_DRAMA_TAKES = 4;
+export const DRAMA_FORMATS = ['series', 'film', 'scene'] as const;
+/** `drama` (default) or `anime`: an anime drama is drawn, with its own anime settings. */
+export const DRAMA_STUDIOS = ['drama', 'anime'] as const;
+export const ANIME_TEMPOS = ['auto', 'one_take', 'slow', 'steady', 'fast', 'rapid'] as const;
+export const ANIME_GENRES = ['auto', 'fight', 'thriller', 'family', 'romance', 'comedy', 'horror'] as const;
+export const ANIME_FPS = [24, 16, 12, 8] as const;
 
-const ENGINE_HELP = 'prime (default: 480p/720p/1080p made directly, 4–44 s clips with sound) | pro (480p drafts + 1080p/4K finals) | fast (cheaper, 480p/720p, no finals)';
+const ENGINE_HELP = 'prime (default: 480p/720p/1080p made directly, 4–44 s clips with sound) | pro (480p drafts + 1080p/4K finals) | fast (cheaper, 480p/720p, no finals). Anime also: kling (3–45 s, 480p draft finished at 1080p) | seedance26 (720p/1080p/4K) | seedance26_flash (720p/1080p) | muse (720p, up to 20 reference pictures)';
 const QUALITY_HELP = 'prime: 480p (default) | 720p | 1080p; pro: also 4k (1080p and 4k are finished drafts); fast: 480p | 720p. Lowered to what the engine can make';
-const FORMAT_HELP = 'series (default: episodes follow the script\'s breaks) | film (the whole script as one continuous film, up to 240 s; for drama ads)';
+const FORMAT_HELP = 'series (default: episodes follow the script\'s breaks) | film (the whole script as one continuous film, up to 240 s; for drama ads) | scene (anime: one continuous clip, up to 44 s)';
+const STUDIO_HELP = 'drama (default) | anime (Genime, the anime studio: drawn in an anime style; `genfire drama looks --studio anime` lists the styles, palettes, tempos and genres)';
+const ANIME_STYLE_HELP = 'Anime: a style id or label (`genfire drama looks --studio anime`)';
+const PALETTE_HELP = 'Anime: a palette id, or none';
+const TEMPO_HELP = `Anime: how long shots run: ${ANIME_TEMPOS.join(' | ')} (one_take = one continuous shot)`;
+const GENRE_HELP = `Anime: the beat and staging grammar: ${ANIME_GENRES.join(' | ')}`;
+const FPS_HELP = `Anime: drawings a second inside a 24 fps film: ${ANIME_FPS.join(' | ')} (12 = on twos)`;
 
 /** Script files read as text; anything else (PDF, DOCX, FDX) is uploaded and read by the server. */
 const TEXT_SCRIPT_EXTENSIONS = new Set(['', '.txt', '.text', '.md', '.markdown', '.fountain', '.spmd']);
@@ -74,7 +89,7 @@ interface DramaView {
 }
 
 interface DramaListRow {
-  id: string; title: string; status: string; style: string; aspect_ratio: string;
+  id: string; studio?: string; title: string; status: string; style: string; aspect_ratio: string;
   episode_count: number; episodes_ready: number; updated_at: string;
 }
 
@@ -120,6 +135,18 @@ interface DramaLookView {
   id: string; label: string; blurb: string; family: string; preview_url: string | null;
 }
 
+interface AnimeCatalogView {
+  object: 'list';
+  studio: 'anime';
+  data: Array<{ id: string; label: string; blurb: string; medium: string; preview_url: string | null }>;
+  palettes: Array<{ id: string; label: string; blurb: string; hexes: string[] }>;
+  engines?: Array<{ id: string; label: string; duration_seconds: { min: number; max: number }; resolutions: string[]; max_references: number; start_frame: boolean; end_frame: boolean }>;
+  tempos: Array<{ id: string; label: string; hint: string }>;
+  genres: Array<{ id: string; label: string; hint: string }>;
+  fps: Array<{ fps: number; label: string; hint: string }>;
+  formats: Array<{ id: string; label: string; hint: string }>;
+}
+
 const dramaPath = (id: string, suffix = '') => `/dramas/${encodeURIComponent(id)}${suffix}`;
 const list = (raw: string | undefined): string[] | undefined => {
   const items = (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -152,11 +179,22 @@ export async function readJsonObject(raw: string, what: string): Promise<Record<
   return parsed as Record<string, unknown>;
 }
 
+/** A JSON array, inline or from a .json file (--cast). */
+export async function readJsonArray(raw: string, what: string): Promise<unknown[]> {
+  const text = raw.trim().startsWith('[') ? raw : await readFile(raw, 'utf8').catch(() => {
+    throw new CliError(`${what} must be a JSON array or the path of a .json file.`, 'invalid_argument');
+  });
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new CliError(`${what} is not valid JSON.`, 'invalid_argument'); }
+  if (!Array.isArray(parsed)) throw new CliError(`${what} must be a JSON array.`, 'invalid_argument');
+  return parsed;
+}
+
 export interface DramaJobFlags {
   episode?: string; episodes?: string; cast?: string; looks?: string; clips?: string; redo?: boolean;
   quality?: string; resolution?: string; instruction?: string;
   tighten?: boolean; nameCards?: boolean; subtitles?: boolean; music?: boolean; cleanSound?: boolean;
-  targetCast?: string; targetLook?: string; targetClip?: string; language?: string;
+  targetCast?: string; targetLook?: string; targetClip?: string; language?: string; takes?: string;
 }
 
 /**
@@ -181,6 +219,8 @@ export function jobFromFlags(kind: string, opts: DramaJobFlags): Record<string, 
   if (clipIds) job.clip_ids = clipIds;
   if (opts.redo) job.redo = true;
   if (opts.quality) job.quality = opts.quality.toLowerCase();
+  const takes = num(opts.takes, '--takes');
+  if (takes !== undefined && takes > 1) job.takes = Math.min(MAX_DRAMA_TAKES, Math.round(takes));
   if (opts.resolution) job.resolution = opts.resolution.toLowerCase();
   if (opts.instruction) job.instruction = opts.instruction;
   if (k === 'dub') {
@@ -252,6 +292,23 @@ export interface DramaAdFlags {
   format?: string; productImage?: string; productName?: string; productNotes?: string; template?: string;
 }
 
+/** The anime settings flags (create and update). */
+export interface DramaAnimeFlags {
+  palette?: string; tempo?: string; genre?: string; fps?: string;
+}
+
+/** `anime` from the flags (style comes from --style on an anime drama), or undefined when none is set. */
+export function animeFromFlags(opts: DramaAnimeFlags & { style?: string; language?: string }, withStyle: boolean): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  if (withStyle && opts.style) out.style = opts.style;
+  if (opts.palette) out.palette = opts.palette.trim().toLowerCase() === 'none' ? null : opts.palette.trim();
+  if (opts.tempo) out.tempo = opts.tempo.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (opts.genre) out.genre = opts.genre.trim().toLowerCase();
+  const fps = num(opts.fps, '--fps');
+  if (fps !== undefined) out.fps = fps;
+  return Object.keys(out).length ? out : undefined;
+}
+
 function adFields(opts: DramaAdFlags): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (opts.format) out.format = opts.format.trim().toLowerCase();
@@ -269,7 +326,7 @@ async function withProductImage<T extends DramaAdFlags>(opts: T): Promise<T> {
   return { ...opts, productImage: (await resolveMediaInput(await createClient(), raw)).url };
 }
 
-export interface DramaUpdateFlags extends DramaAdFlags {
+export interface DramaUpdateFlags extends DramaAdFlags, DramaAnimeFlags {
   title?: string; style?: string; aspect?: string; engine?: string; quality?: string; glam?: string; ifRefused?: string;
   language?: string; episodeSeconds?: string; chooseFace?: string; useTake?: string; useEdit?: string;
 }
@@ -289,6 +346,9 @@ export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unkn
   const seconds = num(opts.episodeSeconds, '--episode-seconds');
   if (seconds !== undefined) settings.episode_seconds = seconds;
   Object.assign(settings, adFields(opts));
+  // On an anime drama the server reads --style as the anime style; the anime flags ride in `anime`.
+  const anime = animeFromFlags(opts, false);
+  if (anime) settings.anime = anime;
   if (Object.keys(settings).length) body.settings = settings;
   if (opts.chooseFace) {
     const at = opts.chooseFace.indexOf('=');
@@ -308,9 +368,36 @@ export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unkn
   return body;
 }
 
-export interface DramaCreateFlags extends DramaAdFlags {
+export interface DramaCreateFlags extends DramaAdFlags, DramaAnimeFlags {
   idea?: string; scriptUrl?: string; title?: string; style?: string; aspect?: string; engine?: string; quality?: string;
-  language?: string; episodes?: string; episodeSeconds?: string;
+  language?: string; episodes?: string; episodeSeconds?: string; studio?: string;
+  /** Anime: the opening frame, the closing frame, and reference pictures (comma-separated). */
+  startImage?: string; endImage?: string; reference?: string;
+}
+
+/** Anime pictures by role from the flags (exported for the tests); undefined when none is given. */
+export function referencesFromFlags(opts: Pick<DramaCreateFlags, 'startImage' | 'endImage' | 'reference'>): Array<{ role: string; url: string }> | undefined {
+  const out: Array<{ role: string; url: string }> = [];
+  if (opts.startImage?.trim()) out.push({ role: 'start', url: opts.startImage.trim() });
+  if (opts.endImage?.trim()) out.push({ role: 'end', url: opts.endImage.trim() });
+  for (const url of list(opts.reference) ?? []) out.push({ role: 'reference', url });
+  return out.length ? out : undefined;
+}
+
+/** The anime pictures with local files and run ids uploaded first (https links pass through). */
+async function withReferenceImages<T extends DramaCreateFlags>(opts: T): Promise<T> {
+  const resolve = async (raw: string | undefined): Promise<string | undefined> => {
+    const clean = raw?.trim();
+    if (!clean || /^https?:\/\//i.test(clean)) return clean;
+    return (await resolveMediaInput(await createClient(), clean)).url;
+  };
+  const refs = list(opts.reference);
+  return {
+    ...opts,
+    startImage: await resolve(opts.startImage),
+    endImage: await resolve(opts.endImage),
+    reference: refs ? (await Promise.all(refs.map(resolve))).filter(Boolean).join(',') : opts.reference,
+  };
 }
 
 /** The create body's settings and title (exported for the tests); the source is added by the command. */
@@ -325,7 +412,31 @@ export function createSettingsFromFlags(opts: DramaCreateFlags): Record<string, 
   if (opts.episodes !== undefined) body.episode_count = opts.episodes.trim().toLowerCase() === 'auto' ? 'auto' : num(opts.episodes, '--episodes');
   const seconds = num(opts.episodeSeconds, '--episode-seconds');
   if (seconds !== undefined) body.episode_seconds = seconds;
+  const studio = opts.studio?.trim().toLowerCase();
+  if (studio) {
+    if (!(DRAMA_STUDIOS as readonly string[]).includes(studio)) throw new CliError(`--studio must be one of: ${DRAMA_STUDIOS.join(', ')}.`, 'invalid_argument');
+    body.studio = studio;
+  }
+  const anime = animeFromFlags(opts, false);
+  if (anime) body.anime = anime;
+  const references = referencesFromFlags(opts);
+  if (references) body.references = references;
   return { ...body, ...adFields(opts) };
+}
+
+/** `add-cast` flags → the PATCH body's `add_cast` (exported for the tests). */
+export function addCastFromFlags(name: string, opts: { kind?: string; description?: string; role?: string }): Record<string, unknown> {
+  const clean = name.trim();
+  if (!clean) throw new CliError('Give the cast member a name.', 'invalid_argument');
+  const kind = opts.kind?.trim().toLowerCase();
+  return {
+    add_cast: {
+      name: clean,
+      ...(kind ? { kind } : {}),
+      ...(opts.description ? { description: opts.description } : {}),
+      ...(opts.role ? { role: opts.role } : {}),
+    },
+  };
 }
 
 function printQuote(q: DramaQuoteView): void {
@@ -430,6 +541,7 @@ const jobOptions = (cmd: Command) => cmd
   .option('--clips <ids>', 'Only these clip ids, comma-separated (clips, final)')
   .option('--redo', 'Redo units that are already done (cast, plan, clips; a reshoot bills again)')
   .option('--quality <q>', 'clips: 480p | 720p | 1080p | 4k instead of the drama\'s setting')
+  .option('--takes <n>', `clips, auto (anime): shoot 2–${4} takes of each clip in one run, each billed; pick one with update --use-take`)
   .option('--resolution <r>', 'final (pro engine): 1080p (default) | 4k')
   .option('--tighten', 'edit: trim dead air').option('--no-tighten', 'edit: keep the full clips')
   .option('--name-cards', 'edit: name cards').option('--no-name-cards', 'edit: no name cards')
@@ -521,17 +633,26 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('-e, --engine <engine>', ENGINE_HELP)
     .option('-q, --quality <q>', QUALITY_HELP)
     .option('--format <format>', FORMAT_HELP)
+    .option('--studio <studio>', STUDIO_HELP)
+    .option('--palette <id>', PALETTE_HELP)
+    .option('--tempo <tempo>', TEMPO_HELP)
+    .option('--genre <genre>', GENRE_HELP)
+    .option('--fps <n>', FPS_HELP)
+    .option('--cast <json>', 'Cast to start with, as JSON (inline or a .json file): [{ "name", "kind"?, "description"?, "personality"?, "looks"?, "role"?, "age"? }]. Anime also: "traits" ({ "gender", "age", "body_type", "eye_color", "hair_color", … }), "style", or { "from_drama_id", "cast_id" } to copy one in (genfire drama elements)')
+    .option('--start-image <image>', 'Anime: the opening frame of the first clip (https URL, local file or run id)')
+    .option('--end-image <image>', 'Anime: the closing frame of the last clip')
+    .option('--reference <images>', 'Anime: reference pictures to follow, comma-separated (up to 10 pictures in all)')
     .option('--product-image <url>', 'Drama ads: the product photo (https URL or a local file), used exactly as given')
     .option('--product-name <name>', 'Drama ads: the product\'s name')
     .option('--product-notes <text>', 'Drama ads: what the story should show about the product')
     .option('--template <id>', 'Start from a ready story (genfire drama templates): no script or idea needed')
     .option('--language <code>', 'Spoken language (en, es, ja, …) or auto (default)')
     .option('--episodes <n>', 'Episode count, 1–30, or auto (default)')
-    .option('--episode-seconds <n>', 'Target seconds per episode (default 60; a film may run to 240)')
+    .option('--episode-seconds <n>', 'Target seconds per episode (default 60; a film may run to 240; an anime scene 4-44)')
     .option('--key <key>', 'Idempotency key (a retry with the same key returns the same drama)')
     .option('-w, --wait', 'Wait for the analysis to finish')
     .option('--timeout <seconds>', 'With --wait: give up waiting after this long (default 1800)')
-    .action(async (scriptFile: string | undefined, opts: DramaCreateFlags & { key?: string; wait?: boolean; timeout?: string }) => {
+    .action(async (scriptFile: string | undefined, opts: DramaCreateFlags & { key?: string; wait?: boolean; timeout?: string; cast?: string }) => {
       const source: Record<string, unknown> = scriptFile
         ? await readScript(scriptFile)
         : opts.scriptUrl ? { script_url: opts.scriptUrl } : {};
@@ -539,7 +660,8 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
       if (!Object.keys(source).length && !opts.template) {
         throw new CliError('Give a script file, --script-url <url>, --idea "<a few lines about the story>", or --template <id>.', 'missing_source');
       }
-      const body = { ...source, ...createSettingsFromFlags(await withProductImage(opts)) };
+      const cast = opts.cast ? await readJsonArray(opts.cast, '--cast') : undefined;
+      const body = { ...source, ...createSettingsFromFlags(await withReferenceImages(await withProductImage(opts))), ...(cast ? { cast } : {}) };
       const d = await publicApiRequest<DramaView>('POST', '/dramas', { body, idempotencyKey: opts.key || randomUUID() });
       await finish(d, opts, pollMs, `Created ${bold(d.id)} — analysing the script (free)`);
     });
@@ -547,9 +669,12 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
   drama.command('list')
     .description('List your dramas, newest first')
     .option('-q, --query <text>', 'Title search')
-    .action(async (opts: { query?: string }) => {
+    .option('--studio <studio>', 'Only drama | anime')
+    .action(async (opts: { query?: string; studio?: string }) => {
       const q = opts.query?.trim();
-      const rows = await publicApiRequest<{ object: 'list'; data: DramaListRow[] }>('GET', q ? `/dramas?q=${encodeURIComponent(q)}` : '/dramas');
+      const studio = opts.studio?.trim().toLowerCase();
+      const params = [q ? `q=${encodeURIComponent(q)}` : '', studio ? `studio=${encodeURIComponent(studio)}` : ''].filter(Boolean).join('&');
+      const rows = await publicApiRequest<{ object: 'list'; data: DramaListRow[] }>('GET', params ? `/dramas?${params}` : '/dramas');
       printResult(rows, () => {
         if (!rows.data.length) {
           process.stdout.write(`${dim('No dramas yet. Start one: genfire drama create script.pdf')}\n`);
@@ -647,9 +772,13 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('-t, --title <title>', 'Rename the series')
     .option('-s, --style <style>', 'A style id or free text')
     .option('-a, --aspect <ratio>', 'Aspect ratio')
-    .option('-e, --engine <engine>', 'prime | pro | fast')
+    .option('-e, --engine <engine>', 'prime | pro | fast (anime also: kling | seedance26 | seedance26_flash | muse)')
     .option('-q, --quality <q>', QUALITY_HELP)
-    .option('--format <format>', 'series | film')
+    .option('--format <format>', 'series | film | scene (anime)')
+    .option('--palette <id>', PALETTE_HELP)
+    .option('--tempo <tempo>', TEMPO_HELP)
+    .option('--genre <genre>', GENRE_HELP)
+    .option('--fps <n>', FPS_HELP)
     .option('--product-image <url>', 'Drama ads: the product photo (https URL or a local file)')
     .option('--product-name <name>', 'Drama ads: the product\'s name')
     .option('--product-notes <text>', 'Drama ads: what the story should show about the product')
@@ -661,7 +790,7 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('--choose-face <castId=versionId>', 'Pick one of a character\'s face options')
     .option('--use-take <episode:clip:take>', 'The take a clip uses in the film')
     .option('--use-edit <episode:edit>', 'The edit an episode plays and exports')
-    .option('--patch <json>', 'More keys as JSON (inline or a .json file): cast, add_look, clip, settings…')
+    .option('--patch <json>', 'More keys as JSON (inline or a .json file): cast, add_look, clip, settings (anime: references), import_cast…')
     .action(async (dramaId: string, opts: DramaUpdateFlags & { patch?: string }) => {
       const body = { ...(opts.patch ? await readJsonObject(opts.patch, '--patch') : {}), ...updateBodyFromFlags(await withProductImage(opts)) };
       if (!Object.keys(body).length) throw new CliError('Nothing to change: pass a flag (see --help) or --patch <json>.', 'nothing_to_change');
@@ -719,6 +848,47 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .action(async (dramaId: string, episode: string, clipArg: string, opts: { yes?: boolean }) => {
       requireYes(opts, 'Removing a clip');
       await patchDrama(dramaId, { remove_clip: { episode_id: episodeRef(episode), clip_id: clipRef(clipArg) } }, `Removed clip ${clipArg}`);
+    });
+
+  drama.command('add-episode <dramaId>')
+    .description('Write the next episode from the story so far, with the same cast (free; plan it with `genfire drama run <id> plan`)')
+    .action(async (dramaId: string) => {
+      await patchDrama(dramaId, { add_episode: true }, 'Added the next episode');
+    });
+
+  drama.command('add-cast <dramaId> <name>')
+    .description('Add a character, location or prop to the cast (free; draw it with a faces or cast job)')
+    .option('-k, --kind <kind>', 'character (default) | location | prop')
+    .option('-d, --description <text>', 'What it looks like: physical and specific')
+    .option('-r, --role <role>', 'Short story role ("Rival", "Hideout")')
+    .action(async (dramaId: string, name: string, opts: { kind?: string; description?: string; role?: string }) => {
+      await patchDrama(dramaId, addCastFromFlags(name, opts), `Added ${name} to the cast`);
+    });
+
+  drama.command('elements')
+    .description('The characters, places and props of your anime dramas, to reuse in another one (free)')
+    .option('-k, --kind <kind>', 'character | location | prop')
+    .option('-q, --query <text>', 'Name search')
+    .action(async (opts: { kind?: string; query?: string }) => {
+      const params = [
+        opts.kind?.trim() ? `kind=${encodeURIComponent(opts.kind.trim().toLowerCase())}` : '',
+        opts.query?.trim() ? `q=${encodeURIComponent(opts.query.trim())}` : '',
+      ].filter(Boolean).join('&');
+      const rows = await publicApiRequest<{ object: 'list'; data: Array<{ drama_id: string; drama_title: string; cast_id: string; kind: string; name: string; thumb_url: string | null }> }>('GET', params ? `/dramas/elements?${params}` : '/dramas/elements');
+      printResult(rows, () => {
+        if (!rows.data.length) {
+          process.stdout.write(`${dim('Nothing yet: characters, places and props appear here once an anime drama has them.')}\n`);
+          return;
+        }
+        printTable(rows.data.map((e) => ({ drama: e.drama_id, title: e.drama_title, cast: e.cast_id, kind: e.kind, name: e.name, picture: e.thumb_url ?? '' })), ['drama', 'title', 'cast', 'kind', 'name', 'picture']);
+        process.stdout.write(`${dim('Bring one in: genfire drama import-cast <dramaId> <drama> <cast>')}\n`);
+      });
+    });
+
+  drama.command('import-cast <dramaId> <fromDramaId> <castId>')
+    .description('Anime: copy a character, place or prop (with its pictures) from another of your anime dramas (free)')
+    .action(async (dramaId: string, fromDramaId: string, castId: string) => {
+      await patchDrama(dramaId, { import_cast: { from_drama_id: fromDramaId, cast_id: castId } }, `Copied ${castId} into the cast`);
     });
 
   drama.command('remove-episode <dramaId> <episode>')
@@ -786,8 +956,29 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     });
 
   drama.command('looks')
-    .description('The looks a drama can be made in: pass an id as --style (free)')
-    .action(async () => {
+    .description('The looks a drama can be made in: pass an id as --style (free). --studio anime: the anime styles, palettes, tempos and genres')
+    .option('--studio <studio>', 'drama (default) | anime')
+    .action(async (opts: { studio?: string }) => {
+      if (opts.studio?.trim().toLowerCase() === 'anime') {
+        const cat = await publicApiRequest<AnimeCatalogView>('GET', '/dramas/looks?studio=anime');
+        printResult(cat, () => {
+          printTable(cat.data.map((s) => ({ id: s.id, label: s.label, look: s.blurb })), ['id', 'label', 'look']);
+          process.stdout.write(`\n${bold('Palettes')} ${dim('(--palette)')}\n`);
+          printTable(cat.palettes.map((p) => ({ id: p.id, label: p.label, colours: p.hexes.join(' ') })), ['id', 'label', 'colours']);
+          process.stdout.write(`\n${bold('Tempos')} ${dim('(--tempo)')}: ${cat.tempos.map((t) => t.id).join(', ')}\n`);
+          process.stdout.write(`${bold('Genres')} ${dim('(--genre)')}: ${cat.genres.map((g) => g.id).join(', ')}\n`);
+          process.stdout.write(`${bold('Frame rates')} ${dim('(--fps)')}: ${cat.fps.map((f) => f.fps).join(', ')}\n`);
+          process.stdout.write(`${bold('Formats')} ${dim('(--format)')}: ${cat.formats.map((f) => f.id).join(', ')}\n`);
+          if (cat.engines?.length) {
+            process.stdout.write(`\n${bold('Engines')} ${dim('(--engine)')}\n`);
+            printTable(cat.engines.map((e) => ({
+              id: e.id, label: e.label, seconds: `${e.duration_seconds.min}–${e.duration_seconds.max}`, resolutions: e.resolutions.join(' '),
+              references: e.max_references, frames: [e.start_frame ? 'start' : '', e.end_frame ? 'end' : ''].filter(Boolean).join('+'),
+            })), ['id', 'label', 'seconds', 'resolutions', 'references', 'frames']);
+          }
+        });
+        return;
+      }
       const rows = await publicApiRequest<{ object: 'list'; data: DramaLookView[] }>('GET', '/dramas/looks');
       printResult(rows, () => {
         printTable(rows.data.map((l) => ({ id: l.id, label: l.label, family: l.family, look: l.blurb })), ['id', 'label', 'family', 'look']);
