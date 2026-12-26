@@ -15,8 +15,10 @@ import { uploadLocalFile } from '../upload.js';
  * `create` starts the free analysis (from a script, an idea or a template:
  * `templates`, `template`, `looks` are the free catalogs); then one job at a
  * time — faces, cast, plan, clips, final, edit, revise, auto, dub — and `get`
- * to follow it. `clip add|clear|upload|remove`, `add-episode`, `add-cast` and `remove-episode` are free
- * edits.
+ * to follow it. `clip add|clear|upload|remove`, `add-episode`, `add-scene`, `add-cast` and `remove-episode` are free
+ * edits. `publication`, `publish`, `review` and `unpublish` put a drama on a
+ * public page (a frozen snapshot, after a review of its media); `published`,
+ * `react`, `comment`, `report` and `follow` act on anyone's published drama.
  *
  * Paid jobs are QUOTE, THEN CONFIRM: `run` without --yes or --max-credits
  * prints the price and starts nothing (a free job starts at once).
@@ -329,12 +331,15 @@ async function withProductImage<T extends DramaAdFlags>(opts: T): Promise<T> {
 export interface DramaUpdateFlags extends DramaAdFlags, DramaAnimeFlags {
   title?: string; style?: string; aspect?: string; engine?: string; quality?: string; glam?: string; ifRefused?: string;
   language?: string; episodeSeconds?: string; chooseFace?: string; useTake?: string; useEdit?: string;
+  /** A Video Studio project id; "none" clears the link. */
+  project?: string;
 }
 
 /** The PATCH body the flags describe, before --patch is merged in (exported for the tests). */
 export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (opts.title) body.title = opts.title;
+  if (opts.project?.trim()) body.project_id = /^(none|null|off)$/i.test(opts.project.trim()) ? null : opts.project.trim();
   const settings: Record<string, unknown> = {};
   if (opts.style) settings.style = opts.style;
   if (opts.aspect) settings.aspect_ratio = opts.aspect;
@@ -370,7 +375,7 @@ export function updateBodyFromFlags(opts: DramaUpdateFlags): Record<string, unkn
 
 export interface DramaCreateFlags extends DramaAdFlags, DramaAnimeFlags {
   idea?: string; scriptUrl?: string; title?: string; style?: string; aspect?: string; engine?: string; quality?: string;
-  language?: string; episodes?: string; episodeSeconds?: string; studio?: string;
+  language?: string; episodes?: string; episodeSeconds?: string; studio?: string; project?: string;
   /** Anime: the opening frame, the closing frame, and reference pictures (comma-separated). */
   startImage?: string; endImage?: string; reference?: string;
 }
@@ -409,6 +414,7 @@ export function createSettingsFromFlags(opts: DramaCreateFlags): Record<string, 
   if (opts.engine) body.engine = opts.engine;
   if (opts.quality) body.quality = opts.quality;
   if (opts.language) body.language = opts.language;
+  if (opts.project?.trim()) body.project_id = opts.project.trim();
   if (opts.episodes !== undefined) body.episode_count = opts.episodes.trim().toLowerCase() === 'auto' ? 'auto' : num(opts.episodes, '--episodes');
   const seconds = num(opts.episodeSeconds, '--episode-seconds');
   if (seconds !== undefined) body.episode_seconds = seconds;
@@ -617,6 +623,120 @@ async function readScript(path: string): Promise<Record<string, unknown>> {
   return { script_url: upload.asset_url, script_name: basename(path) };
 }
 
+export const DRAMA_PUBLICATION_TYPES = ['film', 'series', 'carousel'] as const;
+export const DRAMA_RELATED_FILTERS = ['all', 'most_liked', 'most_viewed', 'from_author'] as const;
+const PUBLICATION_CLEARABLE: Record<string, string> = {
+  name: 'name', slug: 'slug', description: 'description', 'social-post-url': 'social_post_url', cover: 'cover', gallery: 'gallery_media',
+  authors: 'author_user_ids', tags: 'tags', type: 'type',
+};
+
+export interface DramaPublicationFlags {
+  name?: string; slug?: string; description?: string; socialPostUrl?: string; cover?: string; gallery?: string; authors?: string; tags?: string;
+  type?: string; ongoing?: string; showPrompts?: string; showCanvas?: string; discoverable?: string; clear?: string; settings?: string;
+}
+
+function onOff(raw: string | undefined, flag: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (['on', 'true', 'yes', '1'].includes(v)) return true;
+  if (['off', 'false', 'no', '0'].includes(v)) return false;
+  throw new CliError(`${flag} takes on or off.`, 'invalid_argument');
+}
+
+/**
+ * One of the drama's own pictures or videos, as `<type>:<id>`: `job:<take-id>`,
+ * `video:<episode-or-edit-id>`, `media:<picture-version-id | cast-id | poster>`,
+ * or just `poster`. Exported for the tests.
+ */
+export function mediaRefFromFlag(raw: string, flag: string): Record<string, unknown> {
+  const v = raw.trim();
+  if (v.toLowerCase() === 'poster') return { kind: 'poster' };
+  const at = v.indexOf(':');
+  const type = at > 0 ? v.slice(0, at).trim().toLowerCase() : '';
+  const id = at > 0 ? v.slice(at + 1).trim() : '';
+  if (!['job', 'video', 'media'].includes(type) || !id) {
+    throw new CliError(`${flag} takes job:<take-id>, video:<episode-or-edit-id>, media:<picture-or-cast-id> or poster.`, 'invalid_argument');
+  }
+  return { type, id };
+}
+
+/** The publication settings the flags describe (exported for the tests): only what was passed; --clear sends null. */
+export async function publicationFromFlags(opts: DramaPublicationFlags): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = opts.settings ? await readJsonObject(opts.settings, '--settings') : {};
+  if (opts.name !== undefined) out.name = opts.name;
+  if (opts.slug !== undefined) out.slug = opts.slug;
+  if (opts.description !== undefined) out.description = opts.description;
+  if (opts.socialPostUrl !== undefined) out.social_post_url = opts.socialPostUrl;
+  if (opts.cover !== undefined) out.cover = mediaRefFromFlag(opts.cover, '--cover');
+  if (opts.gallery !== undefined) out.gallery_media = (list(opts.gallery) ?? []).map((r) => mediaRefFromFlag(r, '--gallery'));
+  if (opts.authors !== undefined) out.author_user_ids = list(opts.authors) ?? [];
+  if (opts.tags !== undefined) out.tags = list(opts.tags) ?? [];
+  if (opts.type !== undefined) {
+    const type = opts.type.trim().toLowerCase();
+    if (!(DRAMA_PUBLICATION_TYPES as readonly string[]).includes(type)) throw new CliError(`--type must be one of: ${DRAMA_PUBLICATION_TYPES.join(', ')}.`, 'invalid_argument');
+    out.type = type;
+  }
+  const ongoing = onOff(opts.ongoing, '--ongoing');
+  if (ongoing !== undefined) out.is_ongoing = ongoing;
+  const prompts = onOff(opts.showPrompts, '--show-prompts');
+  if (prompts !== undefined) out.show_prompts = prompts;
+  const canvas = onOff(opts.showCanvas, '--show-canvas');
+  if (canvas !== undefined) out.show_canvas = canvas;
+  const discoverable = onOff(opts.discoverable, '--discoverable');
+  if (discoverable !== undefined) out.is_discoverable = discoverable;
+  for (const field of list(opts.clear) ?? []) {
+    const key = PUBLICATION_CLEARABLE[field.toLowerCase()];
+    if (!key) throw new CliError(`--clear takes any of: ${Object.keys(PUBLICATION_CLEARABLE).join(', ')}.`, 'invalid_argument');
+    out[key] = null;
+  }
+  return out;
+}
+
+interface DramaPublicationView {
+  object: 'drama_publication';
+  project_id: string; publication_id: string | null; state: string | null; snapshot_id: string | null;
+  settings: Record<string, unknown> & { name: string | null; slug: string | null };
+  public_url: string | null; has_changes_since_publish: boolean;
+  review: { status: string; flagged: Array<{ key: string; type: string; url: string; label: string; reason: string }> } | null;
+  visibility: { prompts_visible: boolean; canvas_visible: boolean; discoverable: boolean };
+  views?: number; likes?: number; comments?: number;
+}
+
+function printPublication(p: DramaPublicationView): void {
+  const state = p.state ?? 'not published';
+  process.stdout.write(`${bold(p.settings.name || p.project_id)}  ${p.state === 'published' ? green(state) : yellow(state)}\n`);
+  if (p.public_url) process.stdout.write(`${dim('link')}  ${cyan(p.public_url)}\n`);
+  if (p.state === 'published') {
+    process.stdout.write(`${dim('shows')}  prompts ${p.visibility.prompts_visible ? 'on' : 'off'} · plan ${p.visibility.canvas_visible ? 'on' : 'off'} · explore ${p.visibility.discoverable ? 'on' : 'off'}\n`);
+    process.stdout.write(`${dim('seen')}  ${p.views ?? 0} views · ${p.likes ?? 0} likes · ${p.comments ?? 0} comments\n`);
+    if (p.has_changes_since_publish) process.stdout.write(`${yellow('Changed since it was published:')} publish again to show the changes (genfire drama publish ${p.project_id} --yes)\n`);
+  }
+  if (p.review?.flagged.length) {
+    process.stdout.write(`${yellow(`The review flagged ${p.review.flagged.length} item(s):`)}\n`);
+    printTable(p.review.flagged.map((f) => ({ item: f.label, type: f.type, reason: f.reason, url: f.url })), ['item', 'type', 'reason', 'url']);
+    process.stdout.write(`${dim(`Publish without them: genfire drama review ${p.project_id} confirm   ·   or: genfire drama review ${p.project_id} cancel`)}\n`);
+  }
+}
+
+const publicationOptions = (cmd: Command) => cmd
+  .option('--name <title>', 'The public title (separate from the drama\'s own title)')
+  .option('--slug <slug>', 'The link name (kept unless you send a new one)')
+  .option('--description <text>', 'Up to 500 characters')
+  .option('--social-post-url <url>', 'An https link to a post about it')
+  .option('--cover <ref>', 'job:<take-id> | video:<episode-or-edit-id> | media:<picture-or-cast-id> | poster')
+  .option('--gallery <refs>', 'The media the page shows first, comma-separated (same form as --cover)')
+  .option('--authors <userIds>', 'Co-authors, comma-separated (only members of the drama\'s team are kept)')
+  .option('--tags <tags>', 'Comma-separated')
+  .option('--type <type>', 'film | series | carousel (default carousel)')
+  .option('--ongoing <on|off>', 'More episodes are coming')
+  .option('--show-prompts <on|off>', 'Show the prompts behind the pictures and clips (default on)')
+  .option('--show-canvas <on|off>', 'Show the plan and let others copy it; off shows the films only (default on)')
+  .option('--discoverable <on|off>', 'List it in Explore; off keeps the link working (default on)')
+  .option('--clear <fields>', `Clear fields, comma-separated: ${Object.keys(PUBLICATION_CLEARABLE).join(', ')}`)
+  .option('--settings <json>', 'Settings as JSON (inline or a .json file); the flags above win');
+
+const publishedPath = (slug: string, suffix = '') => `/dramas/published/${encodeURIComponent(slug.trim())}${suffix}`;
+
 export function registerDramaCommand(program: Command, deps: { pollMs?: number } = {}): void {
   const pollMs = deps.pollMs ?? 5000;
   const drama = program
@@ -646,6 +766,7 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('--product-name <name>', 'Drama ads: the product\'s name')
     .option('--product-notes <text>', 'Drama ads: what the story should show about the product')
     .option('--template <id>', 'Start from a ready story (genfire drama templates): no script or idea needed')
+    .option('--project <id>', 'File the drama\'s clips and films into one of your projects')
     .option('--language <code>', 'Spoken language (en, es, ja, …) or auto (default)')
     .option('--episodes <n>', 'Episode count, 1–30, or auto (default)')
     .option('--episode-seconds <n>', 'Target seconds per episode (default 60; a film may run to 240; an anime scene 4-44)')
@@ -790,6 +911,7 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .option('--choose-face <castId=versionId>', 'Pick one of a character\'s face options')
     .option('--use-take <episode:clip:take>', 'The take a clip uses in the film')
     .option('--use-edit <episode:edit>', 'The edit an episode plays and exports')
+    .option('--project <id>', 'File the drama\'s clips and films into one of your projects; "none" clears the link')
     .option('--patch <json>', 'More keys as JSON (inline or a .json file): cast, add_look, clip, settings (anime: references), import_cast…')
     .action(async (dramaId: string, opts: DramaUpdateFlags & { patch?: string }) => {
       const body = { ...(opts.patch ? await readJsonObject(opts.patch, '--patch') : {}), ...updateBodyFromFlags(await withProductImage(opts)) };
@@ -856,6 +978,40 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
       await patchDrama(dramaId, { add_episode: true }, 'Added the next episode');
     });
 
+  drama.command('add-scene <dramaId>')
+    .description('Grow the drama by one scene that continues the last clip (free). A one-clip scene becomes a film; a full part starts the next one')
+    .requiredOption('-p, --prompt <text>', 'What happens next, in one or two plain sentences')
+    .option('--seconds <n>', 'Length (fitted to the engine)')
+    .option('--after <clip>', 'The clip it follows: its id or number (default: the last clip)')
+    .option('--episode <episode>', 'The episode or film part to add it to (default: the last one)')
+    .option('--location <castId>', 'The place\'s cast id (default: where the clip before was)')
+    .option('--cast <ids>', 'Cast ids in the scene, comma-separated (default: who was in the clip before)')
+    .option('-t, --title <title>', 'Short title')
+    .option('--cut', 'A cut, not a continuation of the clip before')
+    .action(async (dramaId: string, opts: { prompt: string; seconds?: string; after?: string; episode?: string; location?: string; cast?: string; title?: string; cut?: boolean }) => {
+      const seconds = num(opts.seconds, '--seconds');
+      const castIds = list(opts.cast);
+      const body = {
+        add_scene: {
+          prompt: opts.prompt,
+          ...(seconds !== undefined ? { seconds } : {}),
+          ...(opts.after ? { after_clip_id: clipRef(opts.after) } : {}),
+          ...(opts.episode ? { episode_id: episodeRef(opts.episode) } : {}),
+          ...(opts.location ? { location_id: opts.location } : {}),
+          ...(castIds ? { cast_ids: castIds } : {}),
+          ...(opts.title ? { title: opts.title } : {}),
+          ...(opts.cut ? { continues: false } : {}),
+        },
+      };
+      const d = await publicApiRequest<DramaView & { added?: { episode_id: string; clip_id: string; new_episode: boolean; became_film: boolean } }>('PATCH', dramaPath(dramaId), { body });
+      printResult(d, () => {
+        const a = d.added;
+        process.stdout.write(`${green('✓')} Added a scene${a?.new_episode ? ' (it opens a new part)' : ''}${a?.became_film ? ' — the drama is now a film' : ''}\n`);
+        if (a) process.stdout.write(`${dim('Shoot it (quote first):')} genfire drama run ${shellArg(d.id)} clips --episode ${shellArg(a.episode_id)} --clips ${shellArg(a.clip_id)}\n`);
+        printDrama(d);
+      });
+    });
+
   drama.command('add-cast <dramaId> <name>')
     .description('Add a character, location or prop to the cast (free; draw it with a faces or cast job)')
     .option('-k, --kind <kind>', 'character (default) | location | prop')
@@ -869,15 +1025,30 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .description('The characters, places and props of your anime dramas, to reuse in another one (free)')
     .option('-k, --kind <kind>', 'character | location | prop')
     .option('-q, --query <text>', 'Name search')
-    .action(async (opts: { kind?: string; query?: string }) => {
+    .option('--source <source>', 'cast (default: the cast of your anime dramas) | library (your Elements library) | all')
+    .option('--drama <dramaId>', 'With library or all: the drama being worked on; elements in its linked project come first')
+    .action(async (opts: { kind?: string; query?: string; source?: string; drama?: string }) => {
+      const source = opts.source?.trim().toLowerCase();
+      if (source && !['cast', 'library', 'all'].includes(source)) throw new CliError('--source must be one of: cast, library, all.', 'invalid_argument');
+      const fromLibrary = source === 'library' || source === 'all';
       const params = [
         opts.kind?.trim() ? `kind=${encodeURIComponent(opts.kind.trim().toLowerCase())}` : '',
         opts.query?.trim() ? `q=${encodeURIComponent(opts.query.trim())}` : '',
+        fromLibrary ? `source=${source}` : '',
+        fromLibrary && opts.drama?.trim() ? `drama_id=${encodeURIComponent(opts.drama.trim())}` : '',
       ].filter(Boolean).join('&');
-      const rows = await publicApiRequest<{ object: 'list'; data: Array<{ drama_id: string; drama_title: string; cast_id: string; kind: string; name: string; thumb_url: string | null }> }>('GET', params ? `/dramas/elements?${params}` : '/dramas/elements');
+      const rows = await publicApiRequest<{ object: 'list'; data: Array<{ source?: string; element_id?: string; in_linked_project?: boolean; drama_id: string; drama_title: string; cast_id: string; kind: string; name: string; thumb_url: string | null }> }>('GET', params ? `/dramas/elements?${params}` : '/dramas/elements');
       printResult(rows, () => {
         if (!rows.data.length) {
           process.stdout.write(`${dim('Nothing yet: characters, places and props appear here once an anime drama has them.')}\n`);
+          return;
+        }
+        if (fromLibrary) {
+          printTable(rows.data.map((e) => ({
+            from: e.source === 'library' ? 'library' : e.drama_id, id: e.source === 'library' ? (e.element_id ?? '') : e.cast_id, kind: e.kind, name: e.name,
+            project: e.in_linked_project ? 'yes' : '', picture: e.thumb_url ?? '',
+          })), ['from', 'id', 'kind', 'name', 'project', 'picture']);
+          process.stdout.write(`${dim('Bring a library element in: genfire drama import-element <dramaId> <id>')}\n`);
           return;
         }
         printTable(rows.data.map((e) => ({ drama: e.drama_id, title: e.drama_title, cast: e.cast_id, kind: e.kind, name: e.name, picture: e.thumb_url ?? '' })), ['drama', 'title', 'cast', 'kind', 'name', 'picture']);
@@ -889,6 +1060,12 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
     .description('Anime: copy a character, place or prop (with its pictures) from another of your anime dramas (free)')
     .action(async (dramaId: string, fromDramaId: string, castId: string) => {
       await patchDrama(dramaId, { import_cast: { from_drama_id: fromDramaId, cast_id: castId } }, `Copied ${castId} into the cast`);
+    });
+
+  drama.command('import-element <dramaId> <elementId>')
+    .description('Anime: bring an element of your Elements library into the cast, with its picture (free)')
+    .action(async (dramaId: string, elementId: string) => {
+      await patchDrama(dramaId, { import_cast: { element_id: elementId } }, `Brought ${elementId} into the cast`);
     });
 
   drama.command('remove-episode <dramaId> <episode>')
@@ -921,6 +1098,153 @@ export function registerDramaCommand(program: Command, deps: { pollMs?: number }
       const body = { kind, ...(opts.episode ? { episode_id: episodeRef(opts.episode) } : {}) };
       const out = await publicApiRequest<{ object: 'drama_export'; kind: string; url: string; file_name: string; bytes: number }>('POST', dramaPath(dramaId, '/export'), { body });
       printResult(out, () => process.stdout.write(`${bold(out.file_name)} ${dim('→')} ${cyan(out.url)}\n`));
+    });
+
+  publicationOptions(drama.command('publication <dramaId>'))
+    .description('Read how a drama is (or would be) published; with settings flags, save them without publishing')
+    .option('--preview', 'Also build the page as it would publish now (nothing is made public)')
+    .action(async (dramaId: string, opts: DramaPublicationFlags & { preview?: boolean }) => {
+      const settings = await publicationFromFlags(opts);
+      if (opts.preview) {
+        const out = await publicApiRequest<{ publication: DramaPublicationView; preview: Record<string, unknown>; snapshot: Record<string, unknown> | null }>('POST', dramaPath(dramaId, '/publication/preview'), { body: Object.keys(settings).length ? { settings } : {} });
+        printResult(out, () => {
+          printPublication(out.publication);
+          process.stdout.write(`${dim(out.snapshot ? 'A page is up; the preview is what publishing again would show.' : 'Not published yet; the preview is what publishing would show.')} ${dim('(--json for the full pages)')}\n`);
+        });
+        return;
+      }
+      const p = Object.keys(settings).length
+        ? await publicApiRequest<DramaPublicationView>('PATCH', dramaPath(dramaId, '/publication'), { body: { settings } })
+        : await publicApiRequest<DramaPublicationView>('GET', dramaPath(dramaId, '/publication'));
+      printResult(p, () => printPublication(p));
+    });
+
+  publicationOptions(drama.command('publish <dramaId>'))
+    .description('Publish a drama as a public page: a review of its media, then a frozen snapshot anyone can open (free; needs --yes)')
+    .option('-y, --yes', 'Confirm: this makes the drama public')
+    .action(async (dramaId: string, opts: DramaPublicationFlags & { yes?: boolean }) => {
+      if (!opts.yes) throw new CliError('Publishing makes this drama public. Re-run with --yes to confirm.', 'confirmation_required');
+      const settings = await publicationFromFlags(opts);
+      const p = await publicApiRequest<DramaPublicationView>('POST', dramaPath(dramaId, '/publish'), { body: Object.keys(settings).length ? { settings } : {} });
+      printResult(p, () => {
+        process.stdout.write(p.state === 'published' ? `${green('✓')} Published\n` : `${yellow('Not published yet:')} the review needs your answer\n`);
+        printPublication(p);
+      });
+    });
+
+  drama.command('review <dramaId> <answer>')
+    .description('Answer a publication review: confirm (publish with the flagged items hidden) | cancel (drop the review; nothing else changes)')
+    .action(async (dramaId: string, answer: string) => {
+      const a = answer.trim().toLowerCase();
+      if (a !== 'confirm' && a !== 'cancel') throw new CliError('The answer is confirm or cancel.', 'invalid_argument');
+      const p = await publicApiRequest<DramaPublicationView>('POST', dramaPath(dramaId, `/publication/review/${a}`), { body: {} });
+      printResult(p, () => {
+        process.stdout.write(`${green('✓')} ${a === 'confirm' ? 'Published without the flagged items' : 'Review cancelled'}\n`);
+        printPublication(p);
+      });
+    });
+
+  drama.command('unpublish <dramaId>')
+    .description('Take the public page down (the drama, its settings and its link name are kept; needs --yes)')
+    .option('-y, --yes', 'Confirm')
+    .action(async (dramaId: string, opts: { yes?: boolean }) => {
+      if (!opts.yes) throw new CliError('Unpublishing takes the public page down. Re-run with --yes to confirm.', 'confirmation_required');
+      const p = await publicApiRequest<DramaPublicationView>('POST', dramaPath(dramaId, '/unpublish'), { body: {} });
+      printResult(p, () => {
+        process.stdout.write(`${green('✓')} Unpublished\n`);
+        printPublication(p);
+      });
+    });
+
+  drama.command('published <slug>')
+    .description('Read a published drama as anyone sees it, by its slug or id (--comments or --related for those lists)')
+    .option('--comments', 'Its comments instead')
+    .option('--sort <sort>', 'With --comments: top (default) | newest')
+    .option('--related', 'Other published dramas instead')
+    .option('--filter <filter>', `With --related: ${DRAMA_RELATED_FILTERS.join(' | ')}`)
+    .action(async (slug: string, opts: { comments?: boolean; sort?: string; related?: boolean; filter?: string }) => {
+      if (opts.comments) {
+        const sort = opts.sort?.trim().toLowerCase();
+        const out = await publicApiRequest<{ total: number; data: Array<{ id: string; text: string; likes: number; author: { name: string; handle: string | null }; replies?: Array<{ id: string; text: string; likes: number; author: { name: string; handle: string | null } }> }> }>('GET', publishedPath(slug, sort ? `/comments?sort=${encodeURIComponent(sort)}` : '/comments'));
+        printResult(out, () => {
+          if (!out.data.length) { process.stdout.write(`${dim('No comments yet.')}\n`); return; }
+          for (const c of out.data) {
+            process.stdout.write(`${bold(c.author.handle ? `@${c.author.handle}` : c.author.name)}  ${c.text}  ${dim(`${c.likes} likes · ${c.id}`)}\n`);
+            for (const r of c.replies ?? []) process.stdout.write(`    ${bold(r.author.handle ? `@${r.author.handle}` : r.author.name)}  ${r.text}  ${dim(`${r.likes} likes · ${r.id}`)}\n`);
+          }
+        });
+        return;
+      }
+      if (opts.related) {
+        const filter = opts.filter?.trim().toLowerCase();
+        const out = await publicApiRequest<{ data: Array<{ slug: string | null; id: string; title: string; views: number; likes: number; author: { name: string; handle: string | null } }> }>('GET', publishedPath(slug, filter ? `/related?filter=${encodeURIComponent(filter)}` : '/related'));
+        printResult(out, () => printTable(out.data.map((r) => ({ slug: r.slug ?? r.id, title: r.title, author: r.author.handle ? `@${r.author.handle}` : r.author.name, views: r.views, likes: r.likes })), ['slug', 'title', 'author', 'views', 'likes']));
+        return;
+      }
+      const page = await publicApiRequest<{
+        publication: { name: string; description: string | null; public_url: string | null; published_at: string | null };
+        authors: Array<{ name: string; handle: string | null }>;
+        stats: { studio: string; credits: number; generations: number; models: Array<{ label: string; percent: number }> };
+        counts: { views: number; likes: number; comments: number };
+      }>('GET', publishedPath(slug));
+      printResult(page, () => {
+        process.stdout.write(`${bold(page.publication.name)}  ${dim(page.authors.map((a) => (a.handle ? `@${a.handle}` : a.name)).join(', '))}\n`);
+        if (page.publication.description) process.stdout.write(`${page.publication.description}\n`);
+        if (page.publication.public_url) process.stdout.write(`${cyan(page.publication.public_url)}\n`);
+        process.stdout.write(`${page.counts.views} views · ${page.counts.likes} likes · ${page.counts.comments} comments\n`);
+        process.stdout.write(`${dim(`Made with ${page.stats.studio}:`)} ${page.stats.credits} credits · ${page.stats.generations} generations${page.stats.models.length ? ` · ${page.stats.models.map((m) => `${m.label} ${m.percent}%`).join(', ')}` : ''}\n`);
+      });
+    });
+
+  drama.command('react <slug> <reaction>')
+    .description('Your reaction on a published drama: like | dislike | none')
+    .action(async (slug: string, reaction: string) => {
+      const r = reaction.trim().toLowerCase();
+      if (!['like', 'dislike', 'none'].includes(r)) throw new CliError('The reaction is like, dislike or none.', 'invalid_argument');
+      const out = await publicApiRequest<{ reaction: string | null; likes: number }>('POST', publishedPath(slug, '/reaction'), { body: { reaction: r === 'none' ? null : r } });
+      printResult(out, () => process.stdout.write(`${green('✓')} ${out.reaction ?? 'no reaction'} ${dim(`· ${out.likes} likes`)}\n`));
+    });
+
+  drama.command('comment <slug> [text]')
+    .description('Comment on a published drama, under your name (--reply-to for a reply; --like / --unlike / --delete act on a comment)')
+    .option('--reply-to <commentId>', 'The comment this replies to')
+    .option('--like <commentId>', 'Like a comment')
+    .option('--unlike <commentId>', 'Take your like back')
+    .option('--delete <commentId>', 'Delete your comment, or any comment on your own drama (cannot be undone; needs --yes)')
+    .option('-y, --yes', 'Confirm a delete')
+    .action(async (slug: string, text: string | undefined, opts: { replyTo?: string; like?: string; unlike?: string; delete?: string; yes?: boolean }) => {
+      if (opts.delete) {
+        requireYes(opts, 'Deleting a comment');
+        const out = await publicApiRequest<{ deleted: number; total: number }>('DELETE', publishedPath(slug, `/comments/${encodeURIComponent(opts.delete)}`));
+        printResult(out, () => process.stdout.write(`${green('✓')} Deleted ${dim(`· ${out.total} comments left`)}\n`));
+        return;
+      }
+      if (opts.like || opts.unlike) {
+        const id = (opts.like || opts.unlike) as string;
+        const out = await publicApiRequest<{ liked: boolean; likes: number }>('POST', publishedPath(slug, `/comments/${encodeURIComponent(id)}/like`), { body: { on: Boolean(opts.like) } });
+        printResult(out, () => process.stdout.write(`${green('✓')} ${out.liked ? 'Liked' : 'Like removed'} ${dim(`· ${out.likes} likes`)}\n`));
+        return;
+      }
+      if (!text?.trim()) throw new CliError('Give the comment text.', 'invalid_argument');
+      const out = await publicApiRequest<{ id: string; total: number }>('POST', publishedPath(slug, '/comments'), { body: { text, ...(opts.replyTo ? { parent_id: opts.replyTo } : {}) } });
+      printResult(out, () => process.stdout.write(`${green('✓')} Commented ${dim(`· ${out.id}`)}\n`));
+    });
+
+  drama.command('report <slug>')
+    .description('Report a published drama to the moderators')
+    .option('-r, --reason <reason>', 'A short reason (for example copyright)')
+    .option('-d, --details <text>', 'What is wrong, in your words')
+    .action(async (slug: string, opts: { reason?: string; details?: string }) => {
+      const out = await publicApiRequest<{ reported: boolean }>('POST', publishedPath(slug, '/report'), { body: { ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.details ? { details: opts.details } : {}) } });
+      printResult(out, () => process.stdout.write(`${green('✓')} Reported\n`));
+    });
+
+  drama.command('follow <slug>')
+    .description('Follow the author of a published drama (--off to unfollow)')
+    .option('--off', 'Unfollow')
+    .action(async (slug: string, opts: { off?: boolean }) => {
+      const out = await publicApiRequest<{ following: boolean; followers: number }>('POST', publishedPath(slug, '/follow'), { body: { on: !opts.off } });
+      printResult(out, () => process.stdout.write(`${green('✓')} ${out.following ? 'Following' : 'Not following'} ${dim(`· ${out.followers} followers`)}\n`));
     });
 
   drama.command('templates')

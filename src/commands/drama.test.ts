@@ -15,6 +15,8 @@ import {
   createSettingsFromFlags,
   jobCommand,
   jobFromFlags,
+  mediaRefFromFlag,
+  publicationFromFlags,
   referencesFromFlags,
   registerDramaCommand,
   stepCommand,
@@ -94,7 +96,8 @@ test('drama is hidden and has the full verb set', () => {
   assert.ok(cmd);
   assert.equal((cmd as any)._hidden, true);
   assert.deepEqual(cmd.commands.map((c) => c.name()), [
-    'create', 'list', 'get', 'episode', 'estimate', 'run', 'dub', 'update', 'clip', 'add-episode', 'add-cast', 'elements', 'import-cast', 'remove-episode', 'stop', 'export', 'templates', 'template', 'looks',
+    'create', 'list', 'get', 'episode', 'estimate', 'run', 'dub', 'update', 'clip', 'add-episode', 'add-scene', 'add-cast', 'elements', 'import-cast', 'import-element', 'remove-episode', 'stop', 'export',
+    'publication', 'publish', 'review', 'unpublish', 'published', 'react', 'comment', 'report', 'follow', 'templates', 'template', 'looks',
   ]);
   const clip = cmd.commands.find((c) => c.name() === 'clip')!;
   assert.deepEqual(clip.commands.map((c) => c.name()), ['add', 'clear', 'upload', 'remove']);
@@ -459,3 +462,113 @@ test('anime: pictures by role on create, takes on a job, the elements list and i
   const imported = await runCli(['drama', 'import-cast', 'drm_1', 'drm_0', 'c_7'], () => drama());
   assert.deepEqual(imported.calls.map((c) => [c.method, c.url, c.body]), [['PATCH', `${BASE}/dramas/drm_1`, { import_cast: { from_drama_id: 'drm_0', cast_id: 'c_7' } }]]);
 });
+
+const publication = (over: Record<string, unknown> = {}) => ({
+  object: 'drama_publication', project_id: 'drm_1', publication_id: null, state: null, snapshot_id: null,
+  settings: { name: null, slug: null }, public_url: null, has_changes_since_publish: false, review: null,
+  visibility: { prompts_visible: true, canvas_visible: true, discoverable: true }, ...over,
+});
+
+test('long form: add-scene PATCHes one key and prints the clips job; a project links, clears and seeds; library elements list and import', async () => {
+  const added = await runCli(['drama', 'add-scene', 'drm_1', '-p', 'She jumps the gap.', '--seconds', '6', '--after', '2', '--cast', 'c_1,c_2', '--cut'],
+    () => ({ ...drama(), added: { episode_id: 'ep_1', clip_id: 'k_9', new_episode: false, became_film: true } }));
+  assert.equal(`${added.calls[0].method} ${added.calls[0].url}`, `PATCH ${BASE}/dramas/drm_1`);
+  assert.deepEqual(added.calls[0].body, { add_scene: { prompt: 'She jumps the gap.', seconds: 6, after_clip_id: 2, cast_ids: ['c_1', 'c_2'], continues: false } });
+  assert.ok(added.out.includes('clips --episode ep_1 --clips k_9'));
+
+  assert.deepEqual(updateBodyFromFlags({ project: 'proj_1' }), { project_id: 'proj_1' });
+  assert.deepEqual(updateBodyFromFlags({ project: 'none' }), { project_id: null });
+  assert.equal(createSettingsFromFlags({ project: 'proj_1' }).project_id, 'proj_1');
+  const cleared = await runCli(['drama', 'update', 'drm_1', '--project', 'none'], () => drama());
+  assert.deepEqual(cleared.calls[0].body, { project_id: null });
+
+  const elements = await runCli(['drama', 'elements', '--source', 'library', '--drama', 'drm_1'],
+    () => ({ object: 'list', data: [{ source: 'library', element_id: 'el_1', in_linked_project: true, drama_id: '', drama_title: '', cast_id: '', kind: 'prop', name: 'Bike', thumb_url: null }] }));
+  assert.deepEqual(elements.calls.map((c) => c.url), [`${BASE}/dramas/elements?source=library&drama_id=drm_1`]);
+  assert.ok(elements.out.includes('el_1') && elements.out.includes('import-element'));
+  const imported = await runCli(['drama', 'import-element', 'drm_1', 'el_1'], () => drama());
+  assert.deepEqual(imported.calls[0].body, { import_cast: { element_id: 'el_1' } });
+  await assert.rejects(runCli(['drama', 'elements', '--source', 'elsewhere'], () => ({})), /--source/);
+});
+
+test('publication flags: only what is passed is sent, --clear sends null, media refs are typed', async () => {
+  assert.deepEqual(await publicationFromFlags({}), {});
+  assert.deepEqual(
+    await publicationFromFlags({ name: 'Last Duel', tags: 'action, night', cover: 'job:t_1', gallery: 'video:ep_1,poster', showCanvas: 'off', discoverable: 'on', ongoing: 'yes', type: 'Film', clear: 'description,social-post-url' }),
+    {
+      name: 'Last Duel', tags: ['action', 'night'], cover: { type: 'job', id: 't_1' }, gallery_media: [{ type: 'video', id: 'ep_1' }, { kind: 'poster' }],
+      show_canvas: false, is_discoverable: true, is_ongoing: true, type: 'film', description: null, social_post_url: null,
+    },
+  );
+  assert.deepEqual(await publicationFromFlags({ settings: '{"name":"From JSON","tags":["a"]}', name: 'Flag wins' }), { name: 'Flag wins', tags: ['a'] });
+  assert.deepEqual(mediaRefFromFlag('media:c_1', '--cover'), { type: 'media', id: 'c_1' });
+  assert.throws(() => mediaRefFromFlag('https://x/y.png', '--cover'), /--cover/);
+  await assert.rejects(publicationFromFlags({ showPrompts: 'maybe' }), /on or off/);
+  await assert.rejects(publicationFromFlags({ type: 'movie' }), /--type/);
+  await assert.rejects(publicationFromFlags({ clear: 'everything' }), /--clear/);
+});
+
+test('publication reads, saves and previews; publish and unpublish need --yes; review answers on its own routes', async () => {
+  const read = await runCli(['drama', 'publication', 'drm_1'], () => publication());
+  assert.deepEqual(read.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas/drm_1/publication`]);
+  assert.ok(read.out.includes('not published'));
+  const saved = await runCli(['drama', 'publication', 'drm_1', '--name', 'Last Duel', '--clear', 'description'], () => publication());
+  assert.equal(`${saved.calls[0].method} ${saved.calls[0].url}`, `PATCH ${BASE}/dramas/drm_1/publication`);
+  assert.deepEqual(saved.calls[0].body, { settings: { name: 'Last Duel', description: null } });
+  const preview = await runCli(['drama', 'publication', 'drm_1', '--preview', '--tags', 'action'], () => ({ publication: publication(), preview: {}, snapshot: null }));
+  assert.equal(`${preview.calls[0].method} ${preview.calls[0].url}`, `POST ${BASE}/dramas/drm_1/publication/preview`);
+  assert.deepEqual(preview.calls[0].body, { settings: { tags: ['action'] } });
+
+  await assert.rejects(runCli(['drama', 'publish', 'drm_1'], () => publication()), /--yes/);
+  const flagged = publication({ state: 'awaiting_confirm', review: { status: 'awaiting_confirm', flagged: [{ key: 'k', type: 'video', url: 'https://x/t.mp4', label: 'Clip 1', reason: 'Flagged.' }] } });
+  const waiting = await runCli(['drama', 'publish', 'drm_1', '--yes', '--show-prompts', 'on', '--show-canvas', 'on', '--discoverable', 'off'], () => flagged);
+  assert.equal(`${waiting.calls[0].method} ${waiting.calls[0].url}`, `POST ${BASE}/dramas/drm_1/publish`);
+  assert.deepEqual(waiting.calls[0].body, { settings: { show_prompts: true, show_canvas: true, is_discoverable: false } });
+  assert.ok(waiting.out.includes('Clip 1') && waiting.out.includes('review drm_1 confirm'));
+  const plain = await runCli(['drama', 'publish', 'drm_1', '-y'], () => publication({ state: 'published', public_url: 'https://x/genime/p/last-duel' }));
+  assert.deepEqual(plain.calls[0].body, {});
+  assert.ok(plain.out.includes('https://x/genime/p/last-duel'));
+
+  for (const answer of ['confirm', 'cancel']) {
+    const out = await runCli(['drama', 'review', 'drm_1', answer], () => publication());
+    assert.equal(`${out.calls[0].method} ${out.calls[0].url}`, `POST ${BASE}/dramas/drm_1/publication/review/${answer}`);
+  }
+  await assert.rejects(runCli(['drama', 'review', 'drm_1', 'maybe'], () => publication()), /confirm or cancel/);
+  await assert.rejects(runCli(['drama', 'unpublish', 'drm_1'], () => publication()), /--yes/);
+  const down = await runCli(['drama', 'unpublish', 'drm_1', '--yes'], () => publication());
+  assert.equal(`${down.calls[0].method} ${down.calls[0].url}`, `POST ${BASE}/dramas/drm_1/unpublish`);
+});
+
+test('published dramas: the page, comments and related read; react, comment, report and follow each hit one route', async () => {
+  const page = await runCli(['drama', 'published', 'last-duel'], () => ({
+    publication: { name: 'Last Duel', description: 'A duel.', public_url: null, published_at: null }, authors: [{ name: 'Ada', handle: 'ada' }],
+    stats: { studio: 'Genime', credits: 10, generations: 2, models: [{ label: 'Model', percent: 100 }] }, counts: { views: 3, likes: 1, comments: 0 },
+  }));
+  assert.deepEqual(page.calls.map((c) => `${c.method} ${c.url}`), [`GET ${BASE}/dramas/published/last-duel`]);
+  assert.ok(page.out.includes('Last Duel') && page.out.includes('@ada'));
+  const comments = await runCli(['drama', 'published', 'last-duel', '--comments', '--sort', 'newest'], () => ({ total: 0, data: [] }));
+  assert.equal(comments.calls[0].url, `${BASE}/dramas/published/last-duel/comments?sort=newest`);
+  const related = await runCli(['drama', 'published', 'last-duel', '--related', '--filter', 'most_viewed'], () => ({ data: [] }));
+  assert.equal(related.calls[0].url, `${BASE}/dramas/published/last-duel/related?filter=most_viewed`);
+
+  const steps: Array<[string[], string, unknown]> = [
+    [['react', 'last-duel', 'like'], `POST ${BASE}/dramas/published/last-duel/reaction`, { reaction: 'like' }],
+    [['react', 'last-duel', 'none'], `POST ${BASE}/dramas/published/last-duel/reaction`, { reaction: null }],
+    [['comment', 'last-duel', 'Loved it.', '--reply-to', 'cm_1'], `POST ${BASE}/dramas/published/last-duel/comments`, { text: 'Loved it.', parent_id: 'cm_1' }],
+    [['comment', 'last-duel', '--like', 'cm_1'], `POST ${BASE}/dramas/published/last-duel/comments/cm_1/like`, { on: true }],
+    [['comment', 'last-duel', '--unlike', 'cm_1'], `POST ${BASE}/dramas/published/last-duel/comments/cm_1/like`, { on: false }],
+    [['comment', 'last-duel', '--delete', 'cm_1', '--yes'], `DELETE ${BASE}/dramas/published/last-duel/comments/cm_1`, undefined],
+    [['report', 'last-duel', '-r', 'copyright', '-d', 'mine'], `POST ${BASE}/dramas/published/last-duel/report`, { reason: 'copyright', details: 'mine' }],
+    [['follow', 'last-duel'], `POST ${BASE}/dramas/published/last-duel/follow`, { on: true }],
+    [['follow', 'last-duel', '--off'], `POST ${BASE}/dramas/published/last-duel/follow`, { on: false }],
+  ];
+  for (const [argv, route, body] of steps) {
+    const out = await runCli(['drama', ...argv], () => ({ reaction: null, likes: 0, liked: false, id: 'cm_2', total: 1, deleted: 1, reported: true, following: false, followers: 0 }));
+    assert.equal(`${out.calls[0].method} ${out.calls[0].url}`, route);
+    assert.deepEqual(out.calls[0].body, body);
+  }
+  await assert.rejects(runCli(['drama', 'comment', 'last-duel', '--delete', 'cm_1'], () => ({})), /--yes/);
+  await assert.rejects(runCli(['drama', 'comment', 'last-duel'], () => ({})), /comment text/);
+  await assert.rejects(runCli(['drama', 'react', 'last-duel', 'love'], () => ({})), /like, dislike or none/);
+});
+
